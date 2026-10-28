@@ -973,7 +973,10 @@ def _review_shim(**overrides):
         date_dir=None,
         _save_drafts=MagicMock(),
         _update_draft_panel=MagicMock(),
-        _col_keys=(0, 1, 2, 3),
+        _update_cell=MagicMock(),
+        _load_jira_columns=MagicMock(),
+        _update_issue_metadata=MagicMock(),
+        run_worker=MagicMock(),
         query_one=lambda *args: MagicMock(),
         app=SimpleNamespace(notify=MagicMock()),
     )
@@ -1038,7 +1041,7 @@ def test_refresh_retries_truncation_with_doubled_cap(tmp_path, monkeypatch):
     caps = []
 
     async def fake_gather(*args, **kwargs):
-        return tmp_path, {}
+        return tmp_path, {"issues": [{"key": "ABC-1"}]}
 
     async def fake_draft(client, model, prompt, summary, usage, *, max_tokens):
         caps.append(max_tokens)
@@ -1075,7 +1078,7 @@ def test_refresh_reports_failure_after_second_truncation(tmp_path, monkeypatch):
     )
 
     async def fake_gather(*args, **kwargs):
-        return tmp_path, {}
+        return tmp_path, {"issues": [{"key": "ABC-1"}]}
 
     async def always_truncated(client, model, prompt, summary, usage, *, max_tokens):
         raise TruncatedResponseError("truncated")
