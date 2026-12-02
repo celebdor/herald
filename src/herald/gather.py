@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -13,7 +14,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import pyadf
 
 from .config import (
-    DEFAULT_MAX_TOKENS, _find_cached_gather, _get_state_dir, _save_cache_meta,
+    DEFAULT_MAX_TOKENS, UserPrefs, _find_cached_gather, _get_state_dir,
+    _save_cache_meta,
 )
 from .llm import (
     TokenUsage, TruncatedResponseError, call_with_truncation_retry, draft_ryg,
@@ -179,6 +181,7 @@ async def run_gather(
     line_callback=None,
     refresh: bool = False,
     issue_keys: Optional[list[str]] = None,
+    prefs: Optional[UserPrefs] = None,
 ) -> tuple:
     """Run gather_status_data.py and return (date_dir, manifest).
 
@@ -187,6 +190,7 @@ async def run_gather(
     line_callback, if provided, is called with each stderr line as it arrives.
     date_dir is reconstructed from the manifest's date_range.end field.
     When issue_keys is provided, only those specific issues are gathered.
+    prefs, when given, overrides the gatherer's GitHub tuning knobs.
     """
     if not refresh:
         cached = _find_cached_gather(args)
@@ -228,10 +232,27 @@ async def run_gather(
     for key in (issue_keys or []):
         cmd.extend(["--issue", key])
 
+    # Pass GitHub tuning from prefs as environment overrides. Unset values
+    # stay out of the environment so the gatherer's own defaults apply.
+    env = os.environ.copy()
+    if prefs is not None:
+        overrides = {
+            "GITHUB_GRAPHQL_BATCH_SIZE": prefs.github_batch_size,
+            "GITHUB_RETRY_ATTEMPTS": prefs.github_retry_attempts,
+            "GITHUB_RETRY_DELAY_SECONDS": prefs.github_retry_delay_seconds,
+            "GITHUB_MAX_CONCURRENT_REQUESTS": prefs.github_max_concurrent_requests,
+        }
+        env.update({
+            name: str(value)
+            for name, value in overrides.items()
+            if value is not None
+        })
+
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
 
     stderr_lines: list = []

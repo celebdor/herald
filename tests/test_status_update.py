@@ -262,6 +262,10 @@ def test_load_prefs_defaults_when_file_missing(tmp_path):
     assert prefs.writing_rules == []
     assert prefs.jira_url == "https://redhat.atlassian.net"
     assert prefs.profiles == {}
+    assert prefs.github_batch_size is None
+    assert prefs.github_retry_attempts is None
+    assert prefs.github_retry_delay_seconds is None
+    assert prefs.github_max_concurrent_requests is None
 
 
 def test_load_prefs_from_toml(tmp_path):
@@ -289,6 +293,45 @@ project = "TEST"
     assert prefs.jira_url == "https://example.atlassian.net"
     assert prefs.skills_dir == "/custom/skills"
     assert "myprofile" in prefs.profiles
+
+
+def test_load_prefs_github_gather_overrides(tmp_path):
+    prefs_file = tmp_path / "prefs.toml"
+    prefs_file.write_text("""
+[gather]
+github_batch_size = 5
+github_retry_attempts = 4
+github_retry_delay_seconds = 2
+github_max_concurrent_requests = 3
+""")
+
+    prefs = load_prefs(prefs_file)
+
+    assert prefs.github_batch_size == 5
+    assert prefs.github_retry_attempts == 4
+    assert prefs.github_retry_delay_seconds == 2
+    assert prefs.github_max_concurrent_requests == 3
+
+
+def test_load_prefs_invalid_github_overrides_use_gatherer_defaults(
+    tmp_path, capsys,
+):
+    prefs_file = tmp_path / "prefs.toml"
+    prefs_file.write_text("""
+[gather]
+github_batch_size = 0
+github_retry_attempts = "lots"
+github_retry_delay_seconds = -1
+github_max_concurrent_requests = true
+""")
+
+    prefs = load_prefs(prefs_file)
+
+    assert prefs.github_batch_size is None
+    assert prefs.github_retry_attempts is None
+    assert prefs.github_retry_delay_seconds is None
+    assert prefs.github_max_concurrent_requests is None
+    assert capsys.readouterr().err.count("invalid [gather].") == 4
 
 
 def test_cache_key_separates_distinct_custom_jql():
@@ -974,6 +1017,7 @@ def _review_shim(**overrides):
         outcomes={},
         results={},
         date_dir=None,
+        prefs=None,
         _save_drafts=MagicMock(),
         _update_draft_panel=MagicMock(),
         _col_keys=(0, 1, 2, 3),
@@ -1918,3 +1962,71 @@ def test_run_gather_warns_when_window_unresolvable(tmp_path):
 
     assert "reporting_window" not in result
     assert any("reporting window unresolved" in line for line in warnings)
+
+
+def _gather_args():
+    return SimpleNamespace(
+        project="OCPSTRAT",
+        component=None,
+        label=None,
+        assignee=[],
+        exclude=[],
+        days=None,
+        start_date=None,
+        end_date=None,
+    )
+
+
+def _run_gather_with_prefs(tmp_path, prefs):
+    subprocess_manifest = {
+        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
+        "issues": [{"key": "OCPSTRAT-1"}],
+    }
+    proc = _FakeGatherProc(json.dumps(subprocess_manifest).encode())
+    with (
+        patch("herald.gather._find_cached_gather", return_value=None),
+        patch("herald.gather._save_cache_meta"),
+        patch(
+            "herald.gather.asyncio.create_subprocess_exec",
+            new_callable=AsyncMock,
+            return_value=proc,
+        ) as spawn,
+    ):
+        asyncio.run(
+            run_gather(
+                Path("/tmp"), _gather_args(), output_dir=str(tmp_path),
+                prefs=prefs,
+            )
+        )
+    return spawn.call_args.kwargs["env"]
+
+
+def test_run_gather_passes_github_tuning_from_prefs(tmp_path):
+    prefs = UserPrefs(
+        github_batch_size=5,
+        github_retry_attempts=4,
+        github_retry_delay_seconds=2,
+        github_max_concurrent_requests=3,
+    )
+
+    env = _run_gather_with_prefs(tmp_path, prefs)
+
+    assert env["GITHUB_GRAPHQL_BATCH_SIZE"] == "5"
+    assert env["GITHUB_RETRY_ATTEMPTS"] == "4"
+    assert env["GITHUB_RETRY_DELAY_SECONDS"] == "2"
+    assert env["GITHUB_MAX_CONCURRENT_REQUESTS"] == "3"
+
+
+def test_run_gather_omits_unset_github_tuning(tmp_path, monkeypatch):
+    for name in (
+        "GITHUB_GRAPHQL_BATCH_SIZE", "GITHUB_RETRY_ATTEMPTS",
+        "GITHUB_RETRY_DELAY_SECONDS", "GITHUB_MAX_CONCURRENT_REQUESTS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    env = _run_gather_with_prefs(tmp_path, UserPrefs())
+
+    assert "GITHUB_GRAPHQL_BATCH_SIZE" not in env
+    assert "GITHUB_RETRY_ATTEMPTS" not in env
+    assert "GITHUB_RETRY_DELAY_SECONDS" not in env
+    assert "GITHUB_MAX_CONCURRENT_REQUESTS" not in env

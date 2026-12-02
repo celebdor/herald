@@ -117,6 +117,15 @@ writing_rules = [
 url = "https://redhat.atlassian.net"
 # skills_dir = "~/src/ai-helpers/plugins/jira/skills/status-analysis"
 
+[gather]
+# GitHub API tuning for the status-analysis gatherer. Unset values keep the
+# gatherer's defaults. Lower github_batch_size if a run loses PRs to GitHub
+# gateway timeouts; raise retries on flaky networks.
+# github_batch_size = 10
+# github_retry_attempts = 3
+# github_retry_delay_seconds = 5
+# github_max_concurrent_requests = 5
+
 [profiles.my-team]
 project = "MYPROJ"
 component = "My Component"
@@ -128,6 +137,10 @@ exclude = ["bot@example.com"]
 # including the gatherer's built-in status filters.
 jql = 'project = MYPROJ AND assignee = "me@example.com" AND cf[10855] = "openshift-5.1" ORDER BY rank ASC'
 ```
+
+Herald passes `[gather]` values to `gather_status_data.py` as `GITHUB_*`
+environment variables, so they take effect without editing the ai-helpers
+checkout. A gatherer that predates these overrides simply ignores them.
 
 ### Profiles (shorthand arguments)
 

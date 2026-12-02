@@ -34,6 +34,17 @@ url = "https://redhat.atlassian.net"
 # Uncomment and set if you want to pin a specific local checkout:
 # skills_dir = "~/src/ai-helpers/plugins/jira/skills/status-analysis"
 
+[gather]
+# GitHub API tuning, passed to the status-analysis gatherer as environment
+# overrides. Unset values keep the gatherer's defaults (batch size 10,
+# 3 retry attempts, 5s base delay, 5 concurrent requests). Lower the batch
+# size if runs lose PRs to GitHub gateway timeouts; raise retries on flaky
+# networks.
+# github_batch_size = 10
+# github_retry_attempts = 3
+# github_retry_delay_seconds = 5
+# github_max_concurrent_requests = 5
+
 [profiles.ocpstrat-hcp]
 project = "OCPSTRAT"
 component = "Hosted Control Planes"
