@@ -194,6 +194,10 @@ async def run_gather(
     """
     if not refresh:
         cached = _find_cached_gather(args)
+        if cached and not cached[1].get("issues"):
+            # An empty gather holds no status data; serving it from cache
+            # would keep suppressing a real run for the rest of the day.
+            cached = None
         if cached:
             date_dir, cached_manifest = cached
             if line_callback:
@@ -273,6 +277,20 @@ async def run_gather(
     new_manifest = json.loads(stdout_bytes.decode())
     end_date = new_manifest["config"]["date_range"]["end"]
     date_dir = Path(output_dir) / end_date
+
+    if not issue_keys and not new_manifest.get("issues"):
+        # A successful exit with zero issues carries no status data. Do
+        # not persist or cache it as a completed gather; the next run
+        # should try again rather than replay an empty result.
+        message = (
+            "Warning: gather returned no issues; not caching this empty "
+            "result (check the JQL, project, and date range)"
+        )
+        if line_callback:
+            await line_callback(message)
+        else:
+            print(message, file=sys.stderr)
+        return date_dir, new_manifest
 
     # Stamp the completed gather so later cached sessions can distinguish a
     # known capture time from legacy manifests that predate this field.

@@ -1897,7 +1897,7 @@ class _FakeGatherProc:
 def test_run_gather_derives_and_persists_reporting_window(tmp_path):
     subprocess_manifest = {
         "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
-        "issues": [],
+        "issues": [{"key": "OCPSTRAT-1"}],
     }
     proc = _FakeGatherProc(json.dumps(subprocess_manifest).encode())
     args = SimpleNamespace(
@@ -1938,7 +1938,7 @@ def test_run_gather_cached_manifest_gets_derived_window(tmp_path):
     date_dir.mkdir()
     manifest = {
         "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
-        "issues": [],
+        "issues": [{"key": "OCPSTRAT-1"}],
     }
     (date_dir / "manifest.json").write_text(json.dumps(manifest))
     args = SimpleNamespace(project="OCPSTRAT")
@@ -1959,7 +1959,7 @@ def test_run_gather_warns_when_window_unresolvable(tmp_path):
     # exist because run_gather builds the date directory from it.
     subprocess_manifest = {
         "config": {"date_range": {"start": "2026-10-28", "end": "2026-10-21"}},
-        "issues": [],
+        "issues": [{"key": "OCPSTRAT-1"}],
     }
     proc = _FakeGatherProc(json.dumps(subprocess_manifest).encode())
     args = SimpleNamespace(
@@ -2007,6 +2007,71 @@ def _gather_args():
         start_date=None,
         end_date=None,
     )
+
+
+def test_run_gather_does_not_cache_empty_result(tmp_path):
+    subprocess_manifest = {
+        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
+        "issues": [],
+    }
+    proc = _FakeGatherProc(json.dumps(subprocess_manifest).encode())
+    warnings = []
+
+    async def callback(line):
+        warnings.append(line)
+
+    with (
+        patch("herald.gather._find_cached_gather", return_value=None),
+        patch("herald.gather._save_cache_meta") as save_cache,
+        patch(
+            "herald.gather.asyncio.create_subprocess_exec",
+            new_callable=AsyncMock,
+            return_value=proc,
+        ),
+    ):
+        date_dir, result = asyncio.run(
+            run_gather(
+                Path("/tmp"), _gather_args(), output_dir=str(tmp_path),
+                line_callback=callback,
+            )
+        )
+
+    assert result["issues"] == []
+    save_cache.assert_not_called()
+    assert any("no issues" in line for line in warnings)
+    assert not (date_dir / "manifest.json").exists()
+
+
+def test_run_gather_ignores_empty_cached_manifest(tmp_path):
+    date_dir = tmp_path / "2026-10-28"
+    cached_manifest = {
+        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
+        "issues": [],
+    }
+    fresh_manifest = {
+        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
+        "issues": [{"key": "OCPSTRAT-1"}],
+    }
+    proc = _FakeGatherProc(json.dumps(fresh_manifest).encode())
+
+    with (
+        patch(
+            "herald.gather._find_cached_gather",
+            return_value=(date_dir, cached_manifest),
+        ),
+        patch("herald.gather._save_cache_meta"),
+        patch(
+            "herald.gather.asyncio.create_subprocess_exec",
+            new_callable=AsyncMock,
+            return_value=proc,
+        ) as spawn,
+    ):
+        _, result = asyncio.run(
+            run_gather(Path("/tmp"), _gather_args(), output_dir=str(tmp_path))
+        )
+
+    spawn.assert_called_once()
+    assert [issue["key"] for issue in result["issues"]] == ["OCPSTRAT-1"]
 
 
 def _run_gather_with_prefs(tmp_path, prefs):
