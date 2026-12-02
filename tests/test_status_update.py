@@ -1370,6 +1370,38 @@ def test_prune_issue_pr_drops_raw_arrays():
     assert "sha" not in str(pruned)
 
 
+def test_prune_issue_passes_through_coverage_gaps():
+    data = _make_issue_data(
+        events_in_window_complete=False,
+        missing_prs=["https://github.com/o/r/pull/1"],
+        prs=[
+            {
+                "number": 2,
+                "url": "https://github.com/o/r/pull/2",
+                "activity_complete": {"commits": True, "reviews": False},
+            },
+            {
+                "number": 3,
+                "url": "https://github.com/o/r/pull/3",
+                "activity_complete": {"commits": True, "reviews": True},
+            },
+        ],
+    )
+    coverage = _prune_issue(data)["data_coverage"]
+    assert coverage["events_in_window_complete"] is False
+    assert coverage["missing_prs"] == ["https://github.com/o/r/pull/1"]
+    assert coverage["prs_with_incomplete_activity"] == [
+        "https://github.com/o/r/pull/2"
+    ]
+
+
+def test_prune_issue_coverage_unknown_without_flags():
+    coverage = _prune_issue(_make_issue_data())["data_coverage"]
+    assert coverage["events_in_window_complete"] is None
+    assert coverage["missing_prs"] == []
+    assert coverage["prs_with_incomplete_activity"] == []
+
+
 # ─── Reporting window resolution ─────────────────────────────────────────────
 
 

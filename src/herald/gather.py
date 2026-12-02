@@ -350,6 +350,43 @@ def is_significant(data: dict) -> bool:
     return False
 
 
+def _data_coverage(data: dict) -> dict:
+    """Summarize what the gatherer could not collect for this issue.
+
+    The gatherer records incomplete evidence rather than dropping it
+    silently. Pass that through so the LLM can hedge instead of
+    presenting a coverage gap as a quiet or complete week. A missing
+    flag (older gather output) is unknown, not complete.
+    """
+    complete = data.get("events_in_window_complete")
+    if not isinstance(complete, bool):
+        complete = None
+
+    missing_raw = data.get("missing_prs")
+    missing_prs = (
+        [url for url in missing_raw if isinstance(url, str)]
+        if isinstance(missing_raw, list)
+        else []
+    )
+
+    incomplete_activity = []
+    prs = data.get("prs")
+    for pr in (prs if isinstance(prs, list) else []):
+        if not isinstance(pr, dict):
+            continue
+        flags = pr.get("activity_complete")
+        if isinstance(flags, dict) and flags and not all(flags.values()):
+            url = pr.get("url")
+            if isinstance(url, str) and url:
+                incomplete_activity.append(url)
+
+    return {
+        "events_in_window_complete": complete,
+        "missing_prs": missing_prs,
+        "prs_with_incomplete_activity": sorted(set(incomplete_activity)),
+    }
+
+
 def _prune_issue(data: dict, manifest: Optional[dict] = None) -> dict:
     """Return a compact subset of the per-issue JSON suitable for LLM input."""
     issue = data.get("issue", data)
@@ -431,6 +468,7 @@ def _prune_issue(data: dict, manifest: Optional[dict] = None) -> dict:
         }
         for pr in data.get("prs", [])
     ]
+    pruned["data_coverage"] = _data_coverage(data)
 
     # Legacy source-specific in-range buckets can be retained as dated events
     # only when they carry the event's own timestamp. Missing dates remain an
