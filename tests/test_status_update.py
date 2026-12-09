@@ -742,11 +742,8 @@ def test_valid_draft_remains_publishable():
 def test_invalid_draft_does_not_start_publication(draft):
     table = MagicMock()
     review = SimpleNamespace(
-        _current_key=lambda: "ABC-1",
-        drafts={"ABC-1": draft},
-        _publication_tasks={},
-        results={},
-        _col_keys=(0, 1, 2, 3),
+        _current_key=lambda: "ABC-1", drafts={"ABC-1": draft},
+        _publication_tasks={}, results={}, _update_cell=MagicMock(),
         query_one=lambda *args: table,
         app=SimpleNamespace(notify=MagicMock()),
         _start_jira_update=MagicMock(),
@@ -976,7 +973,10 @@ def _review_shim(**overrides):
         date_dir=None,
         _save_drafts=MagicMock(),
         _update_draft_panel=MagicMock(),
-        _col_keys=(0, 1, 2, 3),
+        _update_cell=MagicMock(),
+        _load_jira_columns=MagicMock(),
+        _update_issue_metadata=MagicMock(),
+        run_worker=MagicMock(),
         query_one=lambda *args: MagicMock(),
         app=SimpleNamespace(notify=MagicMock()),
     )
@@ -1041,7 +1041,7 @@ def test_refresh_retries_truncation_with_doubled_cap(tmp_path, monkeypatch):
     caps = []
 
     async def fake_gather(*args, **kwargs):
-        return tmp_path, {}
+        return tmp_path, {"issues": [{"key": "ABC-1"}]}
 
     async def fake_draft(client, model, prompt, summary, usage, *, max_tokens):
         caps.append(max_tokens)
@@ -1078,7 +1078,7 @@ def test_refresh_reports_failure_after_second_truncation(tmp_path, monkeypatch):
     )
 
     async def fake_gather(*args, **kwargs):
-        return tmp_path, {}
+        return tmp_path, {"issues": [{"key": "ABC-1"}]}
 
     async def always_truncated(client, model, prompt, summary, usage, *, max_tokens):
         raise TruncatedResponseError("truncated")

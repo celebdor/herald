@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import tempfile
@@ -32,7 +33,10 @@ from .gather import (
     save_drafts,
     save_draft_input,
 )
-from .jira import get_jira_auth, issue_browse_url, update_jira_status
+from .jira import (
+    format_jira_field, get_issue_fields, get_jira_auth, issue_browse_url,
+    jira_field_value, update_jira_status,
+)
 from .llm import (
     TokenUsage,
     build_system_prompt,
@@ -44,10 +48,35 @@ from .llm import (
 )
 from .validation import validate_draft
 
+logger = logging.getLogger(__name__)
+
+
 def extract_color(draft: str) -> str:
     """Extract an unambiguous R/Y/G color, otherwise report Unknown."""
     color, _ = validate_draft(draft)
     return color or "Unknown"
+
+
+def _manifest_text(value, default: str = "-") -> str:
+    """Render a manifest display field; strings pass through, other shapes render safely."""
+    if value is None or value == "":
+        return default
+    return value if isinstance(value, str) else format_jira_field(value)
+
+
+def _cell_text(value: str | Text) -> str | Text:
+    # Preserve Text objects (e.g. key with link) but ensure overflow ellipsis.
+    if isinstance(value, Text):
+        value.overflow = "ellipsis"
+        value.no_wrap = True
+        return value
+    s = str(value)
+    # Truncation is enforced via column max widths in IssueTable; keep
+    # stored value as plain string so get_cell() stays string-typed for tests.
+    # Overflow ellipsis is handled by the column's fixed width + Text wrapping
+    # on render, but we also add a visible ellipsis for very long strings
+    # when the column is capped.
+    return s
 
 
 async def publish_validated_draft(update, session, jira_url, auth_headers, key, draft):
@@ -164,11 +193,222 @@ class IssueTable(DataTable):
 
     DataTable overrides Widget._on_click, so `@click` span meta never reaches
     the action system; the click is intercepted here instead.
+
+    Adds mouse-draggable column dividers in the header row: drag the right
+    edge of a header cell to resize that column, double-click the edge to
+    auto-fit.
     """
 
     key_column = None  # ColumnKey of the clickable key column, if any.
 
+    MIN_COL_WIDTH = 6
+    DRAG_THRESHOLD = 1
+    DEFAULT_MAX_WIDTH = 40
+    MAX_WIDTHS = {
+        "key": 14,
+        "summary": 60,
+        "priority": 12,
+        "target_version": 22,
+        "color": 10,
+        "action": 14,
+        "status": 16,
+        "assignee": 22,
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._drag_key = None
+        self._drag_start_x = 0
+        self._drag_start_width = 0
+        self._last_divider_click = (None, 0.0)
+        self._manually_sized: set = set()
+        self._full_cells: dict = {}
+        self._original_header_labels: dict = {}
+
+    # ── Width helpers ──────────────────────────────────────────────
+
+    def _max_width_for(self, column_key) -> int:
+        try:
+            key_str = column_key.value if hasattr(column_key, "value") else str(column_key)
+        except Exception:
+            key_str = str(column_key)
+        return self.MAX_WIDTHS.get(key_str, self.DEFAULT_MAX_WIDTH)
+
+    def _refresh_header_dividers(self) -> None:
+        for idx, col in enumerate(self.ordered_columns):
+            base = self._original_header_labels.get(col.key)
+            if base is None:
+                base = col.label.plain.split(" │")[0].strip()
+            if idx >= len(self.ordered_columns) - 1:
+                col.label = Text(base)
+                continue
+            content_w = col.width if not col.auto_width else col.content_width
+            pad = content_w - len(base) - 1
+            if pad < 1:
+                # Column narrower than header; truncate header to fit.
+                if len(base) > content_w - 1:
+                    base = base[: max(1, content_w - 2)] + "…"
+                    pad = 0
+                else:
+                    pad = 1
+            label = Text(base)
+            label.append(" " * pad + "│", style="dim")
+            col.label = label
+        self._require_update_dimensions = True
+        self.refresh(layout=True)
+
+    def _enforce_max_widths(self) -> None:
+        for col in self.columns.values():
+            if col.key in self._manually_sized:
+                continue
+            if not col.auto_width:
+                continue
+            max_w = self._max_width_for(col.key)
+            if col.content_width > max_w:
+                col.width = max_w
+                col.auto_width = False
+                self._require_update_dimensions = True
+        self.refresh(layout=True)
+        self._refresh_header_dividers()
+
+    def store_full_cell(self, row_key, column_key, full_value) -> None:
+        if isinstance(full_value, Text):
+            self._full_cells[(row_key, column_key)] = full_value.plain
+        else:
+            self._full_cells[(row_key, column_key)] = str(full_value)
+
+    def _truncated_for_width(self, full: str, width: int) -> str:
+        cap = max(6, width - 2)
+        if len(full) > cap + 1:
+            return full[: cap - 1] + "…"
+        return full
+
+    def _retruncate_column(self, column_key) -> None:
+        col = self.columns.get(column_key)
+        if col is None:
+            return
+        width = col.width if not col.auto_width else col.content_width
+        for (rk, ck), full in list(self._full_cells.items()):
+            if ck != column_key:
+                continue
+            try:
+                self.update_cell(rk, ck, self._truncated_for_width(full, width), update_width=False)
+            except Exception:
+                pass
+
+    def _set_col_width(self, column_key, width: int) -> None:
+        col = self.columns.get(column_key)
+        if col is None:
+            return
+        col.width = max(self.MIN_COL_WIDTH, int(width))
+        col.auto_width = False
+        self._manually_sized.add(col.key)
+        self._require_update_dimensions = True
+        self.refresh(layout=True)
+        self._refresh_header_dividers()
+        self._retruncate_column(col.key)
+
+    def _fit_col(self, column_key) -> None:
+        col = self.columns.get(column_key)
+        if col is None:
+            return
+        self._manually_sized.discard(col.key)
+        col.auto_width = True
+        self._require_update_dimensions = True
+        self.refresh(layout=True)
+        self._enforce_max_widths()
+        # After re-capping, re-truncate from full values to the capped width.
+        try:
+            width = col.width if not col.auto_width else col.content_width
+            # Enforce may have just fixed it; use the fixed width.
+            if not col.auto_width:
+                width = col.width
+            else:
+                width = self._max_width_for(col.key)
+            self._retruncate_column(col.key)
+        except Exception:
+            pass
+        self._refresh_header_dividers()
+
+    def _header_divider_at(self, event) -> object | None:
+        """Return the column key whose right divider was hit in the header, or None."""
+        style = getattr(event, "style", None)
+        meta = style.meta if style is not None else {}
+        if meta.get("row") != -1:
+            return None
+        if event.button != 1:
+            return None
+        # Map virtual x to visible via scroll offset; header is not offset vertically.
+        try:
+            scroll_x = int(self.scroll_x)
+        except Exception:
+            scroll_x = 0
+        # Include row-label gutter in the accumulated width.
+        try:
+            label_w = int(self._row_label_column_width)
+        except Exception:
+            label_w = 0
+        # Cumulative right edge of each column in virtual coords.
+        accum = label_w
+        for col in self.ordered_columns:
+            accum += col.get_render_width(self)
+            visible_edge = accum - scroll_x
+            if abs(event.x - visible_edge) <= self.DRAG_THRESHOLD:
+                return col.key
+            # Also handle click slightly inside the divider's left column:
+            # if x is just left of edge, still counts as that column.
+            if visible_edge - self.DRAG_THRESHOLD < event.x < visible_edge + self.DRAG_THRESHOLD:
+                return col.key
+        return None
+
+    # ── Mouse drag lifecycle ───────────────────────────────────────
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        divider_key = self._header_divider_at(event)
+        if divider_key is not None:
+            col = self.columns.get(divider_key)
+            if col is not None:
+                self._drag_key = divider_key
+                self._drag_start_x = event.x
+                # Use effective width: locked width or current content_width
+                self._drag_start_width = col.width if not col.auto_width else col.content_width
+                self.capture_mouse(True)
+                event.stop()
+                event.prevent_default()
+                # Double-click on divider → auto-fit
+                import time as _time
+                last_key, last_t = self._last_divider_click
+                now = _time.monotonic()
+                if last_key == divider_key and (now - last_t) < 0.35:
+                    self._fit_col(divider_key)
+                    self.capture_mouse(False)
+                    self._drag_key = None
+                    self._last_divider_click = (None, 0.0)
+                    return
+                self._last_divider_click = (divider_key, now)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if self._drag_key is None:
+            return
+        delta = event.x - self._drag_start_x
+        new_width = self._drag_start_width + delta
+        self._set_col_width(self._drag_key, new_width)
+        event.stop()
+        event.prevent_default()
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self._drag_key is not None:
+            self.capture_mouse(False)
+            self._drag_key = None
+            event.stop()
+            event.prevent_default()
+
     async def _on_click(self, event: events.Click) -> None:
+        # Divider clicks are already handled in on_mouse_down; suppress key-click there.
+        if self._header_divider_at(event) is not None:
+            event.stop()
+            event.prevent_default()
+            return
         meta = event.style.meta if event.style is not None else {}
         await super()._on_click(event)
         if self.key_column is None:
@@ -282,7 +522,7 @@ class ReviewScreen(Screen):
         self.jira_url = jira_url
         self.auth_headers = auth_headers
         self.date_dir = date_dir
-        self.prefs = prefs
+        self.prefs = prefs or UserPrefs()
         self.max_tokens = getattr(prefs, "max_tokens", DEFAULT_MAX_TOKENS)
         self.scripts_dir = scripts_dir
         self.args = args
@@ -291,7 +531,8 @@ class ReviewScreen(Screen):
         self.results: dict[str, ReviewResult] = {}
         self._publication_tasks: dict[str, object] = {}
         self._aiohttp_session: Optional[aiohttp.ClientSession] = None
-        self._col_keys = None
+        self._col_keys = {}
+        self._field_generation: dict[str, int] = {}
         # Vim-style search state.
         self._search_matches: list[int] = []
         self._search_idx = 0
@@ -321,28 +562,129 @@ class ReviewScreen(Screen):
     def on_mount(self) -> None:
         table = self.query_one("#issue-table", IssueTable)
         table.cursor_type = "row"
-        self._col_keys = table.add_columns("Key", "Summary", "Color", "Action")
-        table.key_column = self._col_keys[0]
+        self._col_keys = {}
+        for column in self.prefs.resolved_columns:
+            label = Text(column.label)
+            col_key = table.add_column(label, key=column.key)
+            self._col_keys[column.key] = col_key
+            table._original_header_labels[col_key] = column.label
+        table.key_column = self._col_keys.get("key")
         for issue in self.issues:
             key = issue["key"]
             draft = self.drafts.get(key, "")
             color = extract_color(draft)
-            table.add_row(
-                self._key_cell(key),
-                (issue.get("summary") or "")[:60],
-                color,
-                {
+            values = {
+                "key": self._key_cell(key),
+                "summary": _manifest_text(issue.get("summary"), ""),
+                "color": color,
+                "status": _manifest_text(issue.get("status")),
+                "assignee": _manifest_text(issue.get("assignee")),
+                "target_version": "…",
+                "action": {
                     "quiet_skip": "Quiet skip",
                     "missing_data": "No data",
                     "draft_failed": "Draft failed",
                     "invalid_draft": "Invalid draft",
                 }.get(self.outcomes.get(key), "-"),
-                key=key,
-            )
+            }
+            def _cap_for(col_key: str) -> int:
+                ck = self._col_keys.get(col_key)
+                if ck is None:
+                    return 40
+                col = table.columns.get(ck)
+                if col is None or col.key in table._manually_sized:
+                    return 1000
+                return max(6, table._max_width_for(col.key) - 2)
+
+            row_cells = []
+            for column in self.prefs.resolved_columns:
+                raw = values.get(column.key, "…")
+                if isinstance(raw, Text):
+                    raw.overflow = "ellipsis"
+                    raw.no_wrap = True
+                    row_cells.append(raw)
+                else:
+                    s = str(raw)
+                    cap = _cap_for(column.key)
+                    if len(s) > cap + 1:
+                        s = s[: cap - 1] + "…"
+                    row_cells.append(s)
+            table.add_row(*row_cells, key=key)
+            for column in self.prefs.resolved_columns:
+                table.store_full_cell(key, self._col_keys[column.key], values.get(column.key, "…"))
+        table._enforce_max_widths()
         if self.issues:
             table.move_cursor(row=0)
             self._update_panels()
         self._update_status_bar()
+        self.run_worker(self._load_jira_columns([issue["key"] for issue in self.issues]))
+
+    async def _load_jira_columns(self, keys: list[str]) -> None:
+        """Load display metadata without delaying review or LLM drafting."""
+        columns = [
+            column for column in self.prefs.resolved_columns
+            if column.field or column.key == "target_version"
+        ]
+        if not columns or not keys:
+            return
+        field_ids = []
+        for column in columns:
+            if column.field:
+                field_ids.append(column.field.split(".")[0])
+            else:
+                field_ids.extend((self.prefs.target_version_field, "fixVersions"))
+        field_ids = list(dict.fromkeys(field_ids))
+        generations = {}
+        for key in keys:
+            generations[key] = self._field_generation.get(key, 0) + 1
+            self._field_generation[key] = generations[key]
+            for column in columns:
+                # Placeholder writes never change width; only final values do.
+                self._update_cell(key, column.key, "…", update_width=False)
+        sem = asyncio.Semaphore(10)
+        failed = []
+        async with aiohttp.ClientSession() as session:
+            async def load(key):
+                async with sem:
+                    try:
+                        fields = await get_issue_fields(
+                            session, self.jira_url, self.auth_headers, key,
+                            field_ids,
+                        )
+                    except (aiohttp.ClientError, asyncio.TimeoutError):
+                        fields = None
+                    except Exception:
+                        # Unexpected shape errors are bugs, not outages: keep the
+                        # table usable but make them diagnosable in the log.
+                        logger.exception("Unexpected error loading Jira fields for %s", key)
+                        fields = None
+                    # A refresh may have started while this request was in flight;
+                    # its result, including a failure, must not overwrite or warn.
+                    if self._field_generation[key] != generations[key]:
+                        return
+                    if fields is None:
+                        failed.append(key)
+                    for column in columns:
+                        if fields is None:
+                            value = "Unavailable"
+                        else:
+                            raw = (
+                                jira_field_value(fields, column.field) if column.field else
+                                fields.get(self.prefs.target_version_field) or fields.get("fixVersions")
+                            )
+                            value = format_jira_field(raw)
+                        self._update_cell(key, column.key, Text(value))
+            await asyncio.gather(*(load(key) for key in keys))
+            try:
+                self.query_one(IssueTable)._enforce_max_widths()
+            except Exception:
+                pass
+        if failed:
+            self.app.notify(
+                f"Could not load Jira columns for {len(failed)} issue(s). "
+                "Check Jira access and configured field references; r/R retries.",
+                severity="warning",
+            )
 
     def _key_cell(self, key: str) -> Text:
         """Render the key as an underlined hyperlink to the Jira issue page."""
@@ -453,13 +795,47 @@ class ReviewScreen(Screen):
             f"{approved} approved  {skipped} skipped  |  "
             f"j/k=nav  /=search  n/N=match  ^w j/k=panes  "
             f"a=publish  p=retry  s=skip  e=edit  i=revise  r=refresh  R=refresh all  "
-            f"o=open  q=quit"
+            f"o=open  drag header to resize  dbl-click to auto-fit  q=quit"
         )
 
     def _mark_action(self, key: str, label: str) -> None:
-        table = self.query_one("#issue-table", DataTable)
-        table.update_cell(key, self._col_keys[3], label)
+        self._update_cell(key, "action", label)
         self._update_status_bar()
+
+    def _update_cell(self, key: str, column: str, value: str | Text, update_width: bool = True) -> None:
+        """Update a visible column; hidden columns do not affect review actions."""
+        if column in self._col_keys:
+            table = self.query_one("#issue-table", IssueTable)
+            col_key = self._col_keys[column]
+            table.store_full_cell(key, col_key, value)
+            # Keep Text (key link) as-is with overflow, otherwise cap long
+            # strings to the column's max so the table never expands
+            # unboundedly (e.g. Labels with 150 chars). Manual resize
+            # removes the cap for that column.
+            if not isinstance(value, Text):
+                s = str(value)
+                col = table.columns.get(col_key)
+                if col is not None and col.key not in table._manually_sized:
+                    max_w = table._max_width_for(col.key)
+                    # Reserve 2 cells for DataTable's cell_padding.
+                    cap = max(6, max_w - 2)
+                    if len(s) > cap + 1:
+                        s = s[: cap - 1] + "…"
+                value = s
+            else:
+                value.overflow = "ellipsis"
+                value.no_wrap = True
+            table.update_cell(key, col_key, value, update_width=update_width)
+
+    def _update_issue_metadata(self, issues: list[dict]) -> None:
+        refreshed = {issue["key"]: issue for issue in issues}
+        for issue in self.issues:
+            key = issue["key"]
+            if key in refreshed:
+                issue.update(refreshed[key])
+                for column in ("summary", "status", "assignee"):
+                    value = _manifest_text(issue.get(column))
+                    self._update_cell(key, column, value)
 
     def _advance(self) -> None:
         table = self.query_one("#issue-table", DataTable)
@@ -539,8 +915,8 @@ class ReviewScreen(Screen):
             return
         color, error = validate_draft(draft)
         if error:
-            self.query_one("#issue-table", DataTable).update_cell(key, self._col_keys[2], "Unknown")
-            self.query_one("#issue-table", DataTable).update_cell(key, self._col_keys[3], "Invalid draft")
+            self._update_cell(key, "color", "Unknown")
+            self._update_cell(key, "action", "Invalid draft")
             self.app.notify(error, title="Cannot publish", severity="error")
             return
         if result is None or result.action == "skipped":
@@ -595,9 +971,8 @@ class ReviewScreen(Screen):
             _, validation_error = validate_draft(edited)
             self.outcomes[key] = "invalid_draft" if validation_error else "drafted"
             self._save_drafts()
-            table = self.query_one("#issue-table", DataTable)
-            table.update_cell(key, self._col_keys[2], extract_color(edited))
-            table.update_cell(key, self._col_keys[3], "Invalid draft" if validation_error else "-")
+            self._update_cell(key, "color", extract_color(edited))
+            self._update_cell(key, "action", "Invalid draft" if validation_error else "-")
             self._update_draft_panel()
 
     def action_interactive_changes(self) -> None:
@@ -616,10 +991,10 @@ class ReviewScreen(Screen):
         self.run_worker(self._do_refresh(key), exclusive=False)
 
     async def _do_refresh(self, key: str) -> None:
+        self.run_worker(self._load_jira_columns([key]))
         draft_panel = self.query_one("#draft-panel", RichLog)
         draft_panel.loading = True
-        table = self.query_one("#issue-table", DataTable)
-        table.update_cell(key, self._col_keys[3], "Refreshing…")
+        self._update_cell(key, "action", "Refreshing…")
         try:
             date_dir, manifest = await run_gather(
                 self.scripts_dir, self.args,
@@ -628,10 +1003,11 @@ class ReviewScreen(Screen):
             )
 
             self.date_dir = date_dir
+            self._update_issue_metadata(manifest["issues"])
             issue_file = self.date_dir / "issues" / f"{key}.json"
             if not issue_file.exists():
                 self.outcomes[key] = "missing_data"
-                table.update_cell(key, self._col_keys[3], "No data")
+                self._update_cell(key, "action", "No data")
                 self.app.notify(f"No data file for {key} after refresh", severity="error")
                 return
 
@@ -640,7 +1016,7 @@ class ReviewScreen(Screen):
             summary = json.dumps(pruned, indent=2)
             self.summaries[key] = summary
 
-            table.update_cell(key, self._col_keys[3], "Drafting…")
+            self._update_cell(key, "action", "Drafting…")
             draft = await call_with_truncation_retry(
                 lambda cap: draft_ryg(
                     self.client, self.model, self.system_prompt, summary, self.usage,
@@ -656,14 +1032,14 @@ class ReviewScreen(Screen):
             self.outcomes[key] = "invalid_draft" if validation_error else "drafted"
             self._save_drafts()
             save_draft_input(self.date_dir, key, summary)
-            table.update_cell(key, self._col_keys[2], extract_color(draft))
-            table.update_cell(key, self._col_keys[3], "Invalid draft" if validation_error else "-")
+            self._update_cell(key, "color", extract_color(draft))
+            self._update_cell(key, "action", "Invalid draft" if validation_error else "-")
             self.results.pop(key, None)
             self._update_draft_panel()
             self.app.notify(f"{key} refreshed")
         except Exception as e:
             self.outcomes[key] = "draft_failed"
-            table.update_cell(key, self._col_keys[3], "Draft failed")
+            self._update_cell(key, "action", "Draft failed")
             self.app.notify(str(e), title="Refresh failed", severity="error")
         finally:
             draft_panel.loading = False
@@ -678,11 +1054,11 @@ class ReviewScreen(Screen):
         self.run_worker(self._do_refresh_all(), exclusive=False)
 
     async def _do_refresh_all(self) -> None:
+        self.run_worker(self._load_jira_columns([issue["key"] for issue in self.issues]))
         draft_panel = self.query_one("#draft-panel", RichLog)
         draft_panel.loading = True
-        table = self.query_one("#issue-table", DataTable)
         for issue in self.issues:
-            table.update_cell(issue["key"], self._col_keys[3], "Refreshing…")
+            self._update_cell(issue["key"], "action", "Refreshing…")
         try:
             output_dir = getattr(self.args, "output_dir", ".work/weekly-status")
             date_dir, manifest = await run_gather(
@@ -690,8 +1066,9 @@ class ReviewScreen(Screen):
                 refresh=True,
             )
             self.date_dir = date_dir
+            self._update_issue_metadata(manifest["issues"])
             for issue in self.issues:
-                table.update_cell(issue["key"], self._col_keys[3], "Drafting…")
+                self._update_cell(issue["key"], "action", "Drafting…")
 
             if self.date_dir:
                 drafts_path = _drafts_path(self.date_dir)
@@ -726,8 +1103,8 @@ class ReviewScreen(Screen):
             for issue in self.issues:
                 key = issue["key"]
                 draft = self.drafts.get(key, "")
-                table.update_cell(key, self._col_keys[2], extract_color(draft))
-                table.update_cell(key, self._col_keys[3], {
+                self._update_cell(key, "color", extract_color(draft))
+                self._update_cell(key, "action", {
                     "quiet_skip": "Quiet skip",
                     "missing_data": "No data",
                     "draft_failed": "Draft failed",
@@ -770,9 +1147,8 @@ class ReviewScreen(Screen):
                 _, validation_error = validate_draft(revised)
                 self.outcomes[key] = "invalid_draft" if validation_error else "drafted"
                 self._save_drafts()
-                table = self.query_one("#issue-table", DataTable)
-                table.update_cell(key, self._col_keys[2], extract_color(revised))
-                table.update_cell(key, self._col_keys[3], "Invalid draft" if validation_error else "-")
+                self._update_cell(key, "color", extract_color(revised))
+                self._update_cell(key, "action", "Invalid draft" if validation_error else "-")
                 self._update_draft_panel()
             except Exception as e:
                 self.app.notify(str(e), title="Revision failed", severity="error")
@@ -798,9 +1174,8 @@ class ReviewScreen(Screen):
             _, validation_error = validate_draft(revised)
             self.outcomes[key] = "invalid_draft" if validation_error else "drafted"
             self._save_drafts()
-            table = self.query_one("#issue-table", DataTable)
-            table.update_cell(key, self._col_keys[2], extract_color(revised))
-            table.update_cell(key, self._col_keys[3], "Invalid draft" if validation_error else "-")
+            self._update_cell(key, "color", extract_color(revised))
+            self._update_cell(key, "action", "Invalid draft" if validation_error else "-")
             self._update_draft_panel()
         except Exception as e:
             self.app.notify(str(e), title="Revision failed", severity="error")

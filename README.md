@@ -14,6 +14,7 @@ grounded in real activity and shaped by your team's own reporting rules.
 - **Automated data gathering** — pulls issue activity from Jira and GitHub (PRs, reviews, commits) for a configurable date range
 - **LLM-drafted updates** — produces Red/Yellow/Green status summaries using your project's analysis and formatting rules
 - **Interactive TUI review** — side-by-side view of the new draft and the previous status for each issue, so "what changed since last week" is front and center
+- **Configurable columns** — choose and reorder built-in columns or display arbitrary Jira fields; use [`herald fields`](#finding-column-fields) to discover field references and inspect values
 - **In-app editing** — edit drafts in `$EDITOR`, request AI revisions via the API, or hand off to a coding agent (Claude Code, pi, OpenCode) for tool-assisted changes
 - **Single-issue refresh** — re-gather and re-draft one issue without restarting the pipeline
 - **Same-day caching** — gathered data and drafts are cached per UTC day; subsequent runs skip re-gathering
@@ -93,6 +94,8 @@ gateway's plain model id without client-specific context-window suffixes.
 Cost estimates come from LiteLLM's public pricing database. An unknown model
 id still runs, but the session summary reports zero cost for it.
 
+The `herald fields` helper requires only the two Jira variables above.
+
 ### Preferences file
 
 Copy the default config and customize:
@@ -115,7 +118,11 @@ writing_rules = [
 
 [jira]
 url = "https://redhat.atlassian.net"
+target_version_field = "customfield_10855"
 # skills_dir = "~/src/ai-helpers/plugins/jira/skills/status-analysis"
+
+[tui]
+columns = ["key", "summary", "target_version", "color", "action"]
 
 [profiles.my-team]
 project = "MYPROJ"
@@ -128,6 +135,103 @@ exclude = ["bot@example.com"]
 # including the gatherer's built-in status filters.
 jql = 'project = MYPROJ AND assignee = "me@example.com" AND cf[10855] = "openshift-5.1" ORDER BY rank ASC'
 ```
+
+`[tui] columns` chooses the visible columns and their order. Built-in names
+are `key`, `summary`, `target_version`, `color`, `action`, `status`, and `assignee`.
+The list must be non-empty and contain no duplicate names or field references. Omitting
+the setting uses the five columns shown above. Review actions and key/summary
+search still work when their columns are hidden.
+
+Add arbitrary Jira fields with inline tables, using a field ID and an optional
+label (defaults to the field reference):
+
+```toml
+[tui]
+columns = [
+  "key",
+  "summary",
+  { label = "Priority", field = "priority.name" },
+  { label = "Components", field = "components.name" },
+  { label = "Team", field = "customfield_12345" },
+  "target_version",
+  "color",
+  "action",
+]
+```
+
+References are relative to the Jira issue's `fields` object; use API field IDs,
+not Jira display names. Dotted paths select nested properties and traverse
+arrays, as in `components.name`. Strings, numbers, and booleans display directly;
+arrays display comma-separated values. Objects use their `displayName`, `name`,
+`value`, or `key` when available, otherwise compact JSON. Empty or missing values
+display `-` (including field IDs Jira omits because they are unknown or inaccessible).
+All requested fields load together in one request per issue in the background
+when review opens and on `r`/`R`. Failed requests show `Unavailable` and a warning.
+Long values are truncated with `…` to the column’s width (capped at 40–60 cells); drag the `│` divider in the header to resize and double-click it to auto-fit.
+
+Each row represents a Jira issue. **Target version** shows its Jira release
+target, using `[jira] target_version_field` (Red Hat's `customfield_10855` by
+default), with `fixVersions` as a fallback when empty. Set the field to
+`"fixVersions"` for Jira installations that use only fix versions. Multiple
+versions appear comma-separated. Values load in the background when review
+opens and reload on `r`/`R`, including when gathered data is cached. `-` means
+no version is set; `Unavailable` means the lookup failed. Hiding this column and
+all custom field columns disables the extra Jira requests.
+
+### Finding column fields
+
+Use `herald fields` to find field references without starting the TUI:
+
+```bash
+# Search field names or IDs (case-insensitive); omit the query to list all
+herald fields "target version"
+
+# Inspect values on an issue, or search for a known value
+herald fields "target version" --issue OCPSTRAT-2666
+herald fields "4.22" --issue OCPSTRAT-2666
+
+# Get a copyable prefs entry for a field, or inspect its full JSON value
+herald fields customfield_10855 --issue OCPSTRAT-2666
+herald fields assignee --issue OCPSTRAT-2666 --json
+```
+
+Results show field references, names, types, and optional value previews. A
+single match includes an entry to paste into `[tui] columns`. Use `--json` to
+inspect full objects and choose nested paths such as `assignee.displayName`.
+JSON results include `present` and `value` when inspecting an issue; an empty
+value is distinct from a field that Jira did not return. No matches produces
+an empty JSON array, or a message in normal output.
+
+This command requires only `JIRA_USERNAME` and `JIRA_API_TOKEN`, and uses
+`[jira] url` from prefs. Override the prefs file with
+`herald fields --prefs /path/to/prefs.toml`. It uses the
+[Jira field catalog](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-fields/#api-rest-api-3-field-get),
+so results depend on the fields Jira exposes to your account. With `--issue`,
+searches also include that issue's raw field values.
+
+For example, to add a Priority column:
+
+1. Run `herald fields priority --issue OCPSTRAT-2666` with an issue you can access.
+2. Copy the returned column entry into the existing `[tui] columns` array in
+   `~/.config/herald/prefs.toml`. For Jira's standard priority field, that entry is
+   `{ label = "Priority", field = "priority" }`.
+3. Place it where you want the column to appear, then start Herald again:
+
+```toml
+[tui]
+columns = [
+  "key",
+  "summary",
+  { label = "Priority", field = "priority" },
+  "target_version",
+  "color",
+  "action",
+]
+```
+
+The helper prints configuration suggestions; it does not edit your preferences.
+An exact field ID takes precedence over substring matches. Custom field IDs
+vary between Jira installations, so use the IDs returned by your own instance.
 
 ### Profiles (shorthand arguments)
 
@@ -224,6 +328,9 @@ herald --project OCPSTRAT --skip-quiet
 
 # Custom date range
 herald --project OCPSTRAT --start-date 2026-08-01 --end-date 2026-08-15
+
+# Discover fields for custom review columns
+herald fields "target version" --issue OCPSTRAT-2666
 ```
 
 Gathered Jira/GitHub evidence defaults to `.work/weekly-status` and can be
@@ -248,6 +355,7 @@ The app has two phases: a pipeline screen (gather + draft) and the review screen
 | `r` | Refresh current issue (re-gather + re-draft) |
 | `R` | Refresh all issues (re-gather + re-draft) |
 | `q` | Quit review |
+| drag header | Drag a column divider in the table header to resize; double-click the divider to auto-fit |
 
 When `coding_agent` is configured in prefs, `i` suspends the TUI and opens the agent interactively. Otherwise it uses a single API call. Supported agents: `claude`, `pi`, `opencode`.
 
@@ -271,6 +379,7 @@ the data flows for gathering, caching, review, revision, and Jira publication.
 src/herald/
 ├── cli.py        # Argument parsing and entry point
 ├── config.py     # UserPrefs, path resolution, caching
+├── fields.py     # Field discovery, value previews, column config suggestions
 ├── llm.py        # LLM client, cost tracking, drafting, system prompt
 ├── gather.py     # Data gathering subprocess, issue processing, batch drafting
 ├── jira.py       # Jira API: auth, ADF conversion, field updates
