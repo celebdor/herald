@@ -171,6 +171,22 @@ def _cache_key(args) -> str:
         str(getattr(args, "days", 7)),
         getattr(args, "start_date", None) or "",
         getattr(args, "end_date", None) or "",
+        getattr(args, "output_dir", ".work/weekly-status") or "",
+    ]
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
+def _legacy_cache_key(args) -> str:
+    parts = [
+        args.project or "",
+        getattr(args, "component", None) or "",
+        getattr(args, "label", None) or "",
+        getattr(args, "jql", None) or "",
+        ",".join(sorted(getattr(args, "assignee", None) or [])),
+        ",".join(sorted(getattr(args, "exclude", None) or [])),
+        str(getattr(args, "days", 7)),
+        getattr(args, "start_date", None) or "",
+        getattr(args, "end_date", None) or "",
     ]
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
@@ -181,34 +197,73 @@ def _find_cached_gather(args) -> Optional[tuple]:
     Cache expires when the meta file was written on a different calendar day
     (UTC) than today, since the default gather range ends "today".
     """
-    cache_dir = _get_cache_dir() / _cache_key(args)
-    if not cache_dir.exists():
-        return None
-    meta_path = cache_dir / "cache_meta.json"
-    if not meta_path.exists():
-        return None
-    mtime = datetime.fromtimestamp(meta_path.stat().st_mtime, tz=timezone.utc)
-    if mtime.date() != datetime.now(tz=timezone.utc).date():
-        return None
-    try:
-        with open(meta_path) as f:
-            meta = json.load(f)
-        date_dir = Path(meta["date_dir"])
-        manifest_path = date_dir / "manifest.json"
-        if not manifest_path.exists():
-            return None
-        with open(manifest_path) as f:
-            manifest = json.load(f)
-        return date_dir, manifest
-    except (json.JSONDecodeError, KeyError, OSError):
-        return None
+    debug = os.environ.get("HERALD_CACHE_DEBUG") or os.environ.get("HERALD_DEBUG")
+    for key in (_cache_key(args), _legacy_cache_key(args)):
+        cache_dir = _get_cache_dir() / key
+        if not cache_dir.exists():
+            if debug:
+                print(f"[herald cache] miss: no cache dir for key {key}", file=sys.stderr)
+            continue
+        meta_path = cache_dir / "cache_meta.json"
+        if not meta_path.exists():
+            if debug:
+                print(f"[herald cache] miss: no meta for key {key}", file=sys.stderr)
+            continue
+        mtime = datetime.fromtimestamp(meta_path.stat().st_mtime, tz=timezone.utc)
+        today = datetime.now(tz=timezone.utc).date()
+        if mtime.date() != today:
+            if debug:
+                print(f"[herald cache] miss: stale mtime {mtime.date()} != today {today} for key {key}", file=sys.stderr)
+            continue
+        try:
+            with open(meta_path) as f:
+                meta = json.load(f)
+            raw_dir = meta["date_dir"]
+            candidates = [Path(raw_dir)]
+            if not candidates[0].is_absolute():
+                candidates.append(Path.cwd() / raw_dir)
+            date_dir = None
+            manifest = None
+            for cand in candidates:
+                manifest_path = cand / "manifest.json"
+                if manifest_path.exists():
+                    try:
+                        with open(manifest_path) as f:
+                            manifest = json.load(f)
+                        date_dir = cand
+                        break
+                    except (json.JSONDecodeError, OSError) as e:
+                        if debug:
+                            print(f"[herald cache] miss: bad manifest at {cand}: {e}", file=sys.stderr)
+                        continue
+                elif debug:
+                    print(f"[herald cache] miss: manifest not found at {cand}", file=sys.stderr)
+            if date_dir is None or manifest is None:
+                if debug:
+                    print(f"[herald cache] miss: no manifest candidate for key {key} (raw_dir={raw_dir!r})", file=sys.stderr)
+                continue
+            if debug:
+                print(f"[herald cache] hit: key={key} date_dir={date_dir}", file=sys.stderr)
+            if key == _legacy_cache_key(args) and key != _cache_key(args):
+                _save_cache_meta(args, date_dir)
+            return date_dir, manifest
+        except (json.JSONDecodeError, KeyError, OSError) as e:
+            if debug:
+                print(f"[herald cache] miss: meta error for key {key}: {e}", file=sys.stderr)
+            continue
+    if debug:
+        print(f"[herald cache] final miss for keys {[_cache_key(args), _legacy_cache_key(args)]} cwd={Path.cwd()}", file=sys.stderr)
+    return None
 
 
 def _save_cache_meta(args, date_dir: Path) -> None:
     cache_dir = _get_cache_dir() / _cache_key(args)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    # Store an absolute path so later runs from a different cwd (worktree,
+    # IDE, etc.) can still locate the manifest.
+    stored = str(Path(date_dir).resolve()) if not Path(date_dir).is_absolute() else str(date_dir)
     with open(cache_dir / "cache_meta.json", "w") as f:
-        json.dump({"date_dir": str(date_dir)}, f)
+        json.dump({"date_dir": stored}, f)
 
 
 # ─── Path Resolution ─────────────────────────────────────────────────────────

@@ -403,3 +403,54 @@ def test_custom_columns_share_requests_and_refresh(monkeypatch, with_target):
             await review._load_jira_columns(["ABC-1"])
             assert str(table.get_cell("ABC-1", "jira:priority.name")) == "Low"
     asyncio.run(run())
+
+
+def test_column_resize_mouse():
+    """Header divider drag resizes a column; double-click auto-fits."""
+    from rich.style import Style
+    from textual import events
+
+    from herald.app import IssueTable
+
+    async def run():
+        review = make_review(["key", "summary", "color"])
+        async with ReviewApp(review).run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            table = review.query_one(IssueTable)
+            # _set_col_width enforces a minimum and disables auto_width.
+            table._set_col_width("summary", 50)
+            assert table.columns["summary"].width == 50
+            assert not table.columns["summary"].auto_width
+            table._set_col_width("summary", 2)
+            assert table.columns["summary"].width == table.MIN_COL_WIDTH
+            table._fit_col("summary")
+            assert table.columns["summary"].auto_width
+
+            # Drag the first column divider 5 cells wider.
+            label_w = int(table._row_label_column_width) if hasattr(table, "_row_label_column_width") else 0
+            first_key = table.ordered_columns[0].key
+            divider_x = label_w + table.ordered_columns[0].get_render_width(table) - int(table.scroll_x)
+            style = Style(meta={"row": -1, "column": 0})
+            down = events.MouseDown(table, x=divider_x, y=0, delta_x=0, delta_y=0, button=1, shift=False, meta=False, ctrl=False, style=style)
+            before_width = table.columns[first_key].width if not table.columns[first_key].auto_width else table.columns[first_key].content_width
+            table.on_mouse_down(down)
+            assert table._drag_key == first_key
+            move = events.MouseMove(table, x=divider_x + 5, y=0, delta_x=5, delta_y=0, button=1, shift=False, meta=False, ctrl=False, style=style)
+            table.on_mouse_move(move)
+            assert table.columns[first_key].width == before_width + 5
+            assert not table.columns[first_key].auto_width
+            up = events.MouseUp(table, x=divider_x + 5, y=0, delta_x=0, delta_y=0, button=1, shift=False, meta=False, ctrl=False, style=style)
+            table.on_mouse_up(up)
+            assert table._drag_key is None
+
+            # Double-click divider auto-fits.
+            table._set_col_width(first_key, 40)
+            assert not table.columns[first_key].auto_width
+            divider_x2 = (int(table._row_label_column_width) if hasattr(table, "_row_label_column_width") else 0) + table.ordered_columns[0].get_render_width(table) - int(table.scroll_x)
+            style2 = Style(meta={"row": -1, "column": 0})
+            down2 = events.MouseDown(table, x=divider_x2, y=0, delta_x=0, delta_y=0, button=1, shift=False, meta=False, ctrl=False, style=style2)
+            table.on_mouse_down(down2)
+            table.on_mouse_down(down2)  # second quick click
+            assert table.columns[first_key].auto_width
+
+    asyncio.run(run())

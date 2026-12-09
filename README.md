@@ -167,6 +167,7 @@ arrays display comma-separated values. Objects use their `displayName`, `name`,
 display `-` (including field IDs Jira omits because they are unknown or inaccessible).
 All requested fields load together in one request per issue in the background
 when review opens and on `r`/`R`. Failed requests show `Unavailable` and a warning.
+Long values are truncated with `…` to the column’s width (capped at 40–60 cells); drag the `│` divider in the header to resize and double-click it to auto-fit.
 
 Each row represents a Jira issue. **Target version** shows its Jira release
 target, using `[jira] target_version_field` (Red Hat's `customfield_10855` by
@@ -354,6 +355,7 @@ The app has two phases: a pipeline screen (gather + draft) and the review screen
 | `r` | Refresh current issue (re-gather + re-draft) |
 | `R` | Refresh all issues (re-gather + re-draft) |
 | `q` | Quit review |
+| drag header | Drag a column divider in the table header to resize; double-click the divider to auto-fit |
 
 When `coding_agent` is configured in prefs, `i` suspends the TUI and opens the agent interactively. Otherwise it uses a single API call. Supported agents: `claude`, `pi`, `opencode`.
 
