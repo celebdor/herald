@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -217,6 +218,9 @@ class IssueTable(DataTable):
 
     SORT_PLACEHOLDERS = {"…", "Unavailable", "-", ""}
 
+    # Split into alternating text/digit parts for natural-order sorting.
+    _NATURAL_SPLIT = re.compile(r"([0-9]+)")
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._drag_key = None
@@ -229,7 +233,6 @@ class IssueTable(DataTable):
         self._sort_column = None
         self._sort_reverse = False
         self._original_order: list = []
-        self._sortable_values: dict = {}
 
     # ── Sorting ─────────────────────────────────────────────────────
 
@@ -274,75 +277,128 @@ class IssueTable(DataTable):
             self._sort_reverse = False
         self._apply_sort()
 
+    def reapply_sort(self) -> None:
+        """Re-run the active sort after cell values changed.
+
+        Async Jira column loads can fill in a column that was sorted while
+        it still showed `…` placeholders; without this the sort indicator
+        stays up over a visibly unsorted table.
+        """
+        self._apply_sort()
+
     def _restore_original_order(self) -> None:
         if not self._original_order:
             return
-        order_index = {key: idx for idx, key in enumerate(self._original_order)}
-        try:
-            from textual.widgets._data_table import TwoWayDict
+        order_index = {key.value: idx for idx, key in enumerate(self._original_order)}
 
-            items = list(self._data.items())
-            items.sort(key=lambda kv: order_index.get(kv[0], 10_000))
-            self._row_locations = TwoWayDict(
-                {rk: idx for idx, (rk, _) in enumerate(items)}
-            )
-            if hasattr(self, "_update_count"):
-                self._update_count += 1
-            self.refresh()
-        except Exception:
-            logger.exception("Failed to restore original order")
+        def original_key(cell) -> int:
+            issue_key = cell.plain if isinstance(cell, Text) else str(cell)
+            return order_index.get(issue_key, len(order_index))
+
+        anchor = self._anchor_row_key()
+        self._reorder_rows(original_key)
+        self._reanchor_cursor(anchor)
         self._refresh_header_dividers()
 
     def _is_sort_placeholder(self, value: str) -> bool:
         return value.strip() in self.SORT_PLACEHOLDERS
 
-    def _sort_key_for(self, column_key):
-        col_key = column_key
-        reverse = self._sort_reverse
+    def _column_sort_key(self, column_key, reverse: bool):
+        """Build the sort key function for one column.
 
-        def _key(row) -> tuple:
-            # row is (RowKey, dict) when columns are specified, but we call
-            # sort() with no column filter so row is tuple of cell values.
-            # To keep row identity, we do manual sorting instead; this is
-            # kept for type compat but not used on the hot path.
-            return (0, "")
+        Textual's sort() hands the key function the cells of the columns
+        being sorted, not row identity, and displayed cells are truncated
+        to the column width. We therefore sort by the key column — whose
+        cell text is the issue key — and look up the untruncated value in
+        _full_cells.
 
-        return _key
+        Placeholders (`…`, `Unavailable`, `-`) must sink to the bottom in
+        both directions. A plain flag flips together with reverse=True and
+        would promote them to the top, so pin them with a flag ordered on
+        the bottom side for the current direction; equal placeholder keys
+        keep their stable gather order.
+        """
 
-    def _reorder_by_column(self, column_key, reverse: bool) -> None:
-        """Sort rows by column_key using _sortable_values, placeholders sink to bottom."""
+        def key(cell) -> tuple:
+            issue_key = cell.plain if isinstance(cell, Text) else str(cell)
+            value = self._sort_value_for(issue_key, column_key)
+            if self._is_sort_placeholder(value):
+                return (1, ()) if not reverse else (-1, ())
+            return (0, self._natural_key(value))
 
-        def _row_sort_key(kv) -> tuple:
-            rk, _row_data = kv
-            raw = self._sortable_values.get((rk, column_key))
-            if raw is None:
-                raw = self._full_cells.get((rk, column_key))
-            if raw is None:
-                raw = ""
-            s = str(raw).strip()
-            if s in self.SORT_PLACEHOLDERS:
-                return (1, "")
-            return (0, s.casefold())
+        return key
 
-        try:
-            from textual.widgets._data_table import TwoWayDict
+    def _reorder_rows(self, key_function, reverse: bool = False) -> bool:
+        """Reorder rows through the public DataTable.sort().
 
-            items = list(self._data.items())
-            items.sort(key=_row_sort_key, reverse=reverse)
-            self._row_locations = TwoWayDict(
-                {rk: idx for idx, (rk, _) in enumerate(items)}
-            )
-            if hasattr(self, "_update_count"):
-                self._update_count += 1
-            self.refresh()
-        except Exception:
-            logger.exception("Sort failed for column %r", column_key)
+        Returns True when applied, False when there is no key column to
+        route row identity through (sorting is then unavailable).
+        """
+        if self.key_column is None:
+            return False
+        self.sort(self.key_column, key=key_function, reverse=reverse)
+        return True
 
     def _apply_sort(self) -> None:
         if self._sort_column is None:
             return
-        self._reorder_by_column(self._sort_column, self._sort_reverse)
+        anchor = self._anchor_row_key()
+        if not self._reorder_rows(
+            self._column_sort_key(self._sort_column, self._sort_reverse),
+            self._sort_reverse,
+        ):
+            # No key column: cells cannot be mapped back to their rows,
+            # so sorting is unavailable — clear the state and indicator.
+            self._sort_column = None
+            self._sort_reverse = False
+        self._reanchor_cursor(anchor)
         self._refresh_header_dividers()
+
+    def _anchor_row_key(self):
+        """The row key currently under the cursor, if any."""
+        if not self.row_count or self.cursor_row is None:
+            return None
+        try:
+            return self.ordered_rows[self.cursor_row].key
+        except IndexError:
+            return None
+
+    def _reanchor_cursor(self, anchor) -> None:
+        """Keep the cursor on the same row after a reorder.
+
+        Without this the cursor keeps its index, so the highlighted row
+        becomes a different issue while the draft/status panes still show
+        the old one — and every row-keyed action (a/s/e, publish) would
+        target the newly highlighted issue. move_cursor posts
+        RowHighlighted, so the panes follow the same row.
+        """
+        if anchor is None:
+            return
+        try:
+            new_index = self.get_row_index(anchor)
+        except Exception:
+            return
+        if new_index == self.cursor_row:
+            return
+        self.move_cursor(row=new_index)
+
+    def _sort_value_for(self, issue_key: str, column_key) -> str:
+        raw = self._full_cells.get((issue_key, column_key))
+        return "" if raw is None else str(raw).strip()
+
+    @classmethod
+    def _natural_key(cls, value: str) -> tuple:
+        """Case-insensitive sort key with embedded numbers ordered
+        numerically, so P2 sorts before P10 and 2.9.0 before 2.10.0.
+
+        Parts are tagged (digit/text) so digits only ever compare with
+        digits and text with text, whichever strings they line up
+        against — an untagged mix would raise on e.g. "2.9.0" vs "p1".
+        """
+        return tuple(
+            (0, int(part)) if part.isdigit() else (1, part)
+            for part in cls._NATURAL_SPLIT.split(value.casefold())
+        )
 
     # ── Width helpers ──────────────────────────────────────────────
 
@@ -393,14 +449,8 @@ class IssueTable(DataTable):
         self._refresh_header_dividers()
 
     def store_full_cell(self, row_key, column_key, full_value) -> None:
-        if isinstance(full_value, Text):
-            plain = full_value.plain
-            self._full_cells[(row_key, column_key)] = plain
-            self._sortable_values[(row_key, column_key)] = plain
-        else:
-            s = str(full_value)
-            self._full_cells[(row_key, column_key)] = s
-            self._sortable_values[(row_key, column_key)] = s
+        plain = full_value.plain if isinstance(full_value, Text) else str(full_value)
+        self._full_cells[(row_key, column_key)] = plain
 
     def _truncated_for_width(self, full: str, width: int) -> str:
         cap = max(6, width - 2)
@@ -664,8 +714,10 @@ class ReviewScreen(Screen):
         self._aiohttp_session: Optional[aiohttp.ClientSession] = None
         self._col_keys = {}
         self._field_generation: dict[str, int] = {}
-        # Vim-style search state.
-        self._search_matches: list[int] = []
+        # Vim-style search state: matches are issue keys (row keys), not
+        # row indices — sorting reorders the table, so positions must be
+        # resolved against the table at jump time.
+        self._search_matches: list[str] = []
         self._search_idx = 0
         # Pending Ctrl-w window command (vim split navigation).
         self._pending_window = False
@@ -808,7 +860,11 @@ class ReviewScreen(Screen):
                         self._update_cell(key, column.key, Text(value))
             await asyncio.gather(*(load(key) for key in keys))
             try:
-                self.query_one(IssueTable)._enforce_max_widths()
+                table = self.query_one(IssueTable)
+                # A sort on a column that still showed placeholders was a
+                # no-op; re-apply it now that the real values are in.
+                table.reapply_sort()
+                table._enforce_max_widths()
             except Exception:
                 pass
         if failed:
@@ -968,6 +1024,8 @@ class ReviewScreen(Screen):
                 for column in ("summary", "status", "assignee"):
                     value = _manifest_text(issue.get(column))
                     self._update_cell(key, column, value)
+        # Re-apply an active sort: refreshed values may change the order.
+        self.query_one(IssueTable).reapply_sort()
 
     def _advance(self) -> None:
         table = self.query_one("#issue-table", DataTable)
@@ -1010,7 +1068,7 @@ class ReviewScreen(Screen):
         if not query:
             return
         self._search_matches = [
-            i for i, issue in enumerate(self.issues)
+            issue["key"] for issue in self.issues
             if query in issue["key"].lower()
             or query in (issue.get("summary") or "").lower()
         ]
@@ -1018,16 +1076,23 @@ class ReviewScreen(Screen):
             self.app.notify(f"No match for '{query}'", severity="warning")
             return
         self._search_idx = 0
-        table.move_cursor(row=self._search_matches[0])
+        self._move_to_issue(self._search_matches[0])
 
     def _jump_match(self, delta: int) -> None:
         if not self._search_matches:
             self.app.notify("No active search", severity="warning")
             return
         self._search_idx = (self._search_idx + delta) % len(self._search_matches)
-        self.query_one("#issue-table", DataTable).move_cursor(
-            row=self._search_matches[self._search_idx]
-        )
+        self._move_to_issue(self._search_matches[self._search_idx])
+
+    def _move_to_issue(self, issue_key: str) -> None:
+        """Move the row cursor to an issue, wherever sorting put its row."""
+        table = self.query_one("#issue-table", DataTable)
+        try:
+            row = table.get_row_index(issue_key)
+        except Exception:
+            return
+        table.move_cursor(row=row)
 
     def action_search_next(self) -> None:
         self._jump_match(1)
