@@ -215,6 +215,8 @@ class IssueTable(DataTable):
         "assignee": 22,
     }
 
+    SORT_PLACEHOLDERS = {"…", "Unavailable", "-", ""}
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._drag_key = None
@@ -224,6 +226,123 @@ class IssueTable(DataTable):
         self._manually_sized: set = set()
         self._full_cells: dict = {}
         self._original_header_labels: dict = {}
+        self._sort_column = None
+        self._sort_reverse = False
+        self._original_order: list = []
+        self._sortable_values: dict = {}
+
+    # ── Sorting ─────────────────────────────────────────────────────
+
+    def snapshot_original_order(self) -> None:
+        """Remember the current row order as the unsorted baseline."""
+        try:
+            self._original_order = [row.key for row in self.ordered_rows]
+        except Exception:
+            self._original_order = []
+
+    def _header_sort_target(self, event) -> object | None:
+        """Return the header column key under the click, excluding divider hits."""
+        if self._header_divider_at(event) is not None:
+            return None
+        style = getattr(event, "style", None)
+        meta = style.meta if style is not None else {}
+        if meta.get("row") != -1:
+            return None
+        if getattr(event, "button", 1) != 1:
+            return None
+        column_index = meta.get("column")
+        if column_index is None:
+            return None
+        try:
+            return self.ordered_columns[column_index].key
+        except IndexError:
+            return None
+
+    def sort_by_column(self, column_key) -> None:
+        """Cycle sort on column: asc → desc → original order."""
+        if self.row_count == 0:
+            return
+        if self._sort_column == column_key and not self._sort_reverse:
+            self._sort_reverse = True
+        elif self._sort_column == column_key and self._sort_reverse:
+            self._sort_column = None
+            self._sort_reverse = False
+            self._restore_original_order()
+            return
+        else:
+            self._sort_column = column_key
+            self._sort_reverse = False
+        self._apply_sort()
+
+    def _restore_original_order(self) -> None:
+        if not self._original_order:
+            return
+        order_index = {key: idx for idx, key in enumerate(self._original_order)}
+        try:
+            from textual.widgets._data_table import TwoWayDict
+
+            items = list(self._data.items())
+            items.sort(key=lambda kv: order_index.get(kv[0], 10_000))
+            self._row_locations = TwoWayDict(
+                {rk: idx for idx, (rk, _) in enumerate(items)}
+            )
+            if hasattr(self, "_update_count"):
+                self._update_count += 1
+            self.refresh()
+        except Exception:
+            logger.exception("Failed to restore original order")
+        self._refresh_header_dividers()
+
+    def _is_sort_placeholder(self, value: str) -> bool:
+        return value.strip() in self.SORT_PLACEHOLDERS
+
+    def _sort_key_for(self, column_key):
+        col_key = column_key
+        reverse = self._sort_reverse
+
+        def _key(row) -> tuple:
+            # row is (RowKey, dict) when columns are specified, but we call
+            # sort() with no column filter so row is tuple of cell values.
+            # To keep row identity, we do manual sorting instead; this is
+            # kept for type compat but not used on the hot path.
+            return (0, "")
+
+        return _key
+
+    def _reorder_by_column(self, column_key, reverse: bool) -> None:
+        """Sort rows by column_key using _sortable_values, placeholders sink to bottom."""
+
+        def _row_sort_key(kv) -> tuple:
+            rk, _row_data = kv
+            raw = self._sortable_values.get((rk, column_key))
+            if raw is None:
+                raw = self._full_cells.get((rk, column_key))
+            if raw is None:
+                raw = ""
+            s = str(raw).strip()
+            if s in self.SORT_PLACEHOLDERS:
+                return (1, "")
+            return (0, s.casefold())
+
+        try:
+            from textual.widgets._data_table import TwoWayDict
+
+            items = list(self._data.items())
+            items.sort(key=_row_sort_key, reverse=reverse)
+            self._row_locations = TwoWayDict(
+                {rk: idx for idx, (rk, _) in enumerate(items)}
+            )
+            if hasattr(self, "_update_count"):
+                self._update_count += 1
+            self.refresh()
+        except Exception:
+            logger.exception("Sort failed for column %r", column_key)
+
+    def _apply_sort(self) -> None:
+        if self._sort_column is None:
+            return
+        self._reorder_by_column(self._sort_column, self._sort_reverse)
+        self._refresh_header_dividers()
 
     # ── Width helpers ──────────────────────────────────────────────
 
@@ -238,20 +357,22 @@ class IssueTable(DataTable):
         for idx, col in enumerate(self.ordered_columns):
             base = self._original_header_labels.get(col.key)
             if base is None:
-                base = col.label.plain.split(" │")[0].strip()
+                base = col.label.plain.split(" │")[0].split(" ▲")[0].split(" ▼")[0].strip()
+            is_sorted = col.key == self._sort_column
+            indicator = (" ▲" if not self._sort_reverse else " ▼") if is_sorted else ""
+            display = base + indicator
             if idx >= len(self.ordered_columns) - 1:
-                col.label = Text(base)
+                col.label = Text(display)
                 continue
             content_w = col.width if not col.auto_width else col.content_width
-            pad = content_w - len(base) - 1
+            pad = content_w - len(display) - 1
             if pad < 1:
-                # Column narrower than header; truncate header to fit.
-                if len(base) > content_w - 1:
-                    base = base[: max(1, content_w - 2)] + "…"
+                if len(display) > content_w - 1:
+                    display = display[: max(1, content_w - 2)] + "…"
                     pad = 0
                 else:
                     pad = 1
-            label = Text(base)
+            label = Text(display)
             label.append(" " * pad + "│", style="dim")
             col.label = label
         self._require_update_dimensions = True
@@ -273,9 +394,13 @@ class IssueTable(DataTable):
 
     def store_full_cell(self, row_key, column_key, full_value) -> None:
         if isinstance(full_value, Text):
-            self._full_cells[(row_key, column_key)] = full_value.plain
+            plain = full_value.plain
+            self._full_cells[(row_key, column_key)] = plain
+            self._sortable_values[(row_key, column_key)] = plain
         else:
-            self._full_cells[(row_key, column_key)] = str(full_value)
+            s = str(full_value)
+            self._full_cells[(row_key, column_key)] = s
+            self._sortable_values[(row_key, column_key)] = s
 
     def _truncated_for_width(self, full: str, width: int) -> str:
         cap = max(6, width - 2)
@@ -404,7 +529,13 @@ class IssueTable(DataTable):
             event.prevent_default()
 
     async def _on_click(self, event: events.Click) -> None:
-        # Divider clicks are already handled in on_mouse_down; suppress key-click there.
+        # Header click outside divider → sort. Divider clicks already handled in on_mouse_down.
+        sort_target = self._header_sort_target(event)
+        if sort_target is not None:
+            self.sort_by_column(sort_target)
+            event.stop()
+            event.prevent_default()
+            return
         if self._header_divider_at(event) is not None:
             event.stop()
             event.prevent_default()
@@ -613,6 +744,7 @@ class ReviewScreen(Screen):
             for column in self.prefs.resolved_columns:
                 table.store_full_cell(key, self._col_keys[column.key], values.get(column.key, "…"))
         table._enforce_max_widths()
+        table.snapshot_original_order()
         if self.issues:
             table.move_cursor(row=0)
             self._update_panels()
@@ -795,7 +927,7 @@ class ReviewScreen(Screen):
             f"{approved} approved  {skipped} skipped  |  "
             f"j/k=nav  /=search  n/N=match  ^w j/k=panes  "
             f"a=publish  p=retry  s=skip  e=edit  i=revise  r=refresh  R=refresh all  "
-            f"o=open  drag header to resize  dbl-click to auto-fit  q=quit"
+            f"o=open  drag header to resize  dbl-click to auto-fit  click header to sort  q=quit"
         )
 
     def _mark_action(self, key: str, label: str) -> None:
