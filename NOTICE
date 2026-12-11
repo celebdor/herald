@@ -7,8 +7,8 @@ skill in openshift-eng/ai-helpers:
 Both projects are licensed under the Apache License, Version 2.0. The
 derived files are:
 
-    src/herald/status_analysis/scripts/gather_status_data.py
-    src/herald/status_analysis/scripts/adf.py
+    src/herald/status_analysis/gatherer.py
+    src/herald/status_analysis/adf.py
     src/herald/status_analysis/activity-analysis.md
     src/herald/status_analysis/formatting.md
     tests/test_gather_status_data.py

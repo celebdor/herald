@@ -1,6 +1,7 @@
 """Preferences and headless review tests; no network or credentials required."""
 
 import asyncio
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,6 +14,7 @@ from herald.app import ReviewScreen
 from herald.config import DEFAULT_COLUMNS, UserPrefs, load_prefs
 from herald.jira import _issue_url, format_jira_field, get_issue_fields, jira_field_value
 from herald.llm import TokenUsage
+from herald.status_analysis import MANIFEST_SCHEMA_VERSION
 
 
 @pytest.mark.parametrize("content", ["", '[llm]\nmodel = "test"'])
@@ -282,7 +284,14 @@ def test_refresh_updates_configured_columns(monkeypatch, tmp_path, refresh_all, 
     monkeypatch.setattr("herald.app.save_draft_input", MagicMock())
     monkeypatch.setattr("herald.app._drafts_path", lambda _: tmp_path / "drafts.json")
     (tmp_path / "issues").mkdir()
-    (tmp_path / "issues" / "ABC-1.json").write_text('{"issue": {"key": "ABC-1"}}')
+    (tmp_path / "issues" / "ABC-1.json").write_text(json.dumps({
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "issue": {"key": "ABC-1"},
+        "prs": [],
+        "missing_prs": [],
+        "events_in_window": [],
+        "events_in_window_complete": True,
+    }))
 
     async def run():
         review = make_review(columns)

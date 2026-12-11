@@ -129,7 +129,7 @@ class UserPrefs:
             raise ValueError("[jira] target_version_field must be a Jira field ID")
         self.target_version_field = field_id
     # GitHub gather tuning. None means "use the gatherer's default"; values
-    # are passed to gather_status_data.py as environment overrides.
+    # are passed to the bundled gatherer's configuration.
     github_batch_size: Optional[int] = None
     github_retry_attempts: Optional[int] = None
     github_retry_delay_seconds: Optional[int] = None
@@ -304,6 +304,22 @@ def bundled_skills_dir() -> Path:
     return Path(__file__).resolve().parent / _STATUS_ANALYSIS_REL
 
 
+def _get_data_dir() -> Path:
+    """Return the platform-appropriate user data directory for this app."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA", os.path.expanduser("~"))
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+    return Path(base) / "herald"
+
+
+def default_output_dir() -> str:
+    """Default location for gathered status artifacts (XDG data dir)."""
+    return str(_get_data_dir() / "weekly-status")
+
+
 def _get_state_dir() -> Path:
     """Return the per-user state directory for persistent Herald state."""
     if sys.platform == "win32":
@@ -344,8 +360,3 @@ def find_skills_dir(prefs: Optional[UserPrefs] = None) -> Path:
             f"Bundled status-analysis dir not found: {bundled}"
         )
     return bundled
-
-
-def find_scripts_dir(prefs: Optional[UserPrefs] = None) -> Path:
-    """Return the scripts/ subdirectory of the resolved skills dir."""
-    return find_skills_dir(prefs) / "scripts"

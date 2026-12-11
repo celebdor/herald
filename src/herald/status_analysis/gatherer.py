@@ -1,82 +1,28 @@
-#!/usr/bin/env python3
-"""
-Status Data Gatherer for Weekly Status Updates
+"""Status-analysis data gatherer for weekly status updates.
 
-This script uses asyncio to efficiently gather Jira issue data and GitHub PR data
-for the weekly status update workflow. It fetches data in parallel with proper
-rate limiting and outputs structured JSON files for LLM processing.
+Fetches Jira issues, descendants, changelogs, and linked GitHub PR data,
+and writes a manifest plus per-issue JSON files for drafting.
 
-Environment Variables:
-    JIRA_URL: Base URL for JIRA instance (default: https://redhat.atlassian.net)
-    JIRA_API_TOKEN: Your Atlassian API token (required)
-    JIRA_USERNAME: Your Atlassian account email (required)
-    GITHUB_TOKEN: GitHub personal access token with repo scope (required)
-    GITHUB_GRAPHQL_BATCH_SIZE: PRs per GraphQL request (default: 10)
-    GITHUB_RETRY_ATTEMPTS: Attempts for transient GitHub errors (default: 3)
-    GITHUB_RETRY_DELAY_SECONDS: Base delay between retries (default: 5)
-    GITHUB_MAX_CONCURRENT_REQUESTS: Parallel GitHub requests (default: 5)
-
-Usage:
-    python3 gather_status_data.py --project OCPSTRAT --component "Control Plane"
-    python3 gather_status_data.py --project OCPSTRAT --days 7 --verbose
-    python3 gather_status_data.py --project OCPSTRAT --output-dir .work/weekly-status --debug
-
-Output:
-    Creates a directory with:
-    - manifest.json: Processing config and issue list
-    - issues/OCPSTRAT-1234.json: Per-issue data with descendants and PRs
+This module is used in-process by herald: it performs no credential
+lookup, CLI parsing, or logging configuration of its own.
 """
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import logging
-import os
 import re
-import subprocess
-import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, date, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Set, Callable, AsyncIterator, Tuple
 from urllib.parse import urlparse
 
-from adf import adf_to_text as _adf_to_text
+from .adf import adf_to_text as _adf_to_text
 
 
-# Configure logging
 logger = logging.getLogger(__name__)
-
-
-def setup_logging(verbose: bool = False, debug: bool = False) -> None:
-    """Configure logging with appropriate level and format."""
-    if debug:
-        level = logging.DEBUG
-    elif verbose:
-        level = logging.INFO
-    else:
-        level = logging.WARNING
-
-    # Create formatter
-    formatter = logging.Formatter(
-        fmt="%(asctime)s [%(levelname)s] %(message)s",
-        datefmt="%H:%M:%S"
-    )
-
-    # Configure handler for stderr
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(formatter)
-
-    # Configure root logger
-    root_logger = logging.getLogger()
-    root_logger.setLevel(level)
-    root_logger.addHandler(handler)
-
-    # Reduce noise from aiohttp/urllib3
-    logging.getLogger("aiohttp").setLevel(logging.WARNING)
-    logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 
 # Try to import aiohttp, fall back to requests if not available
@@ -89,9 +35,10 @@ except ImportError:
     logger.warning("Falling back to synchronous requests (slower)")
     try:
         import requests
-    except ImportError:
-        logger.error("Either aiohttp or requests is required")
-        sys.exit(1)
+    except ImportError as exc:
+        raise ImportError(
+            "Either aiohttp or requests is required to gather status data"
+        ) from exc
 
 
 # =============================================================================
@@ -108,37 +55,16 @@ JIRA_PAGE_RETRY_ATTEMPTS = 3  # Attempts for a single paginated-list page
 JIRA_PAGE_RETRY_DELAY_SECONDS = 5  # Base delay between page retries (scaled by attempt)
 JIRA_LIST_RESTART_ATTEMPTS = 3  # Whole-list restarts when offsets shift mid-fetch
 
-def _env_positive_int(name: str, default: int) -> int:
-    """Read a positive-integer tuning override from the environment.
-
-    Invalid or non-positive values fall back to the default with a
-    warning, so a bad override cannot silently disable retries or
-    concurrency.
-    """
-    raw = os.environ.get(name)
-    if not raw:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        value = 0
-    if value <= 0:
-        print(
-            f"Warning: ignoring invalid {name}={raw!r}; using {default}",
-            file=sys.stderr,
-        )
-        return default
-    return value
-
-
-# GitHub rate limiting. Each knob can be overridden from the environment;
-# callers such as Herald use that to tune a gather without editing this file.
-GITHUB_MAX_CONCURRENT_REQUESTS = _env_positive_int("GITHUB_MAX_CONCURRENT_REQUESTS", 5)
-GITHUB_GRAPHQL_BATCH_SIZE = _env_positive_int("GITHUB_GRAPHQL_BATCH_SIZE", 10)
-GITHUB_RETRY_ATTEMPTS = _env_positive_int("GITHUB_RETRY_ATTEMPTS", 3)
-GITHUB_RETRY_DELAY_SECONDS = _env_positive_int("GITHUB_RETRY_DELAY_SECONDS", 5)
+# GitHub rate limiting defaults; GatherConfig carries per-run overrides.
+DEFAULT_GITHUB_MAX_CONCURRENT_REQUESTS = 5
+DEFAULT_GITHUB_GRAPHQL_BATCH_SIZE = 10
+DEFAULT_GITHUB_RETRY_ATTEMPTS = 3
+DEFAULT_GITHUB_RETRY_DELAY_SECONDS = 5
 GITHUB_ACTIVITY_PAGE_SIZE = 30  # Commits/reviews per GraphQL connection page
 GITHUB_ACTIVITY_MAX_PAGES = 10  # Extra pages fetched per connection (bounded)
+
+# Bumped when the manifest or per-issue JSON shape changes incompatibly.
+MANIFEST_SCHEMA_VERSION = 1
 
 
 # =============================================================================
@@ -184,6 +110,10 @@ class GatherConfig:
     excluded_assignees: List[str] = field(default_factory=list)
     issue_keys: List[str] = field(default_factory=list)
     jql: Optional[str] = None
+    github_batch_size: int = DEFAULT_GITHUB_GRAPHQL_BATCH_SIZE
+    github_retry_attempts: int = DEFAULT_GITHUB_RETRY_ATTEMPTS
+    github_retry_delay_seconds: int = DEFAULT_GITHUB_RETRY_DELAY_SECONDS
+    github_max_concurrent_requests: int = DEFAULT_GITHUB_MAX_CONCURRENT_REQUESTS
 
 
 @dataclass
@@ -967,10 +897,21 @@ class GitHubClient:
 
     GRAPHQL_URL = "https://api.github.com/graphql"
 
-    def __init__(self, token: str):
+    def __init__(
+        self,
+        token: str,
+        *,
+        batch_size: int = DEFAULT_GITHUB_GRAPHQL_BATCH_SIZE,
+        retry_attempts: int = DEFAULT_GITHUB_RETRY_ATTEMPTS,
+        retry_delay_seconds: int = DEFAULT_GITHUB_RETRY_DELAY_SECONDS,
+        max_concurrent_requests: int = DEFAULT_GITHUB_MAX_CONCURRENT_REQUESTS,
+    ):
         self.token = token
+        self.batch_size = batch_size
+        self.retry_attempts = retry_attempts
+        self.retry_delay_seconds = retry_delay_seconds
         self.session: Optional[aiohttp.ClientSession] = None
-        self.semaphore = asyncio.Semaphore(GITHUB_MAX_CONCURRENT_REQUESTS)
+        self.semaphore = asyncio.Semaphore(max_concurrent_requests)
 
     def _get_headers(self) -> Dict[str, str]:
         return {
@@ -1062,7 +1003,7 @@ class GitHubClient:
         callers can mark the affected data incomplete instead of
         reporting it as complete.
         """
-        for attempt in range(1, GITHUB_RETRY_ATTEMPTS + 1):
+        for attempt in range(1, self.retry_attempts + 1):
             async with self.semaphore:
                 try:
                     if HAS_AIOHTTP:
@@ -1105,17 +1046,17 @@ class GitHubClient:
                 except Exception as e:
                     logger.error(f"{context}: {e}")
                     return None
-            if attempt < GITHUB_RETRY_ATTEMPTS:
-                delay = GITHUB_RETRY_DELAY_SECONDS * attempt
+            if attempt < self.retry_attempts:
+                delay = self.retry_delay_seconds * attempt
                 logger.warning(
                     f"{context}: {error}, retrying in {delay}s "
-                    f"(attempt {attempt}/{GITHUB_RETRY_ATTEMPTS})"
+                    f"(attempt {attempt}/{self.retry_attempts})"
                 )
                 await asyncio.sleep(delay)
             else:
                 logger.error(
                     f"{context}: {error}, giving up after "
-                    f"{GITHUB_RETRY_ATTEMPTS} attempts"
+                    f"{self.retry_attempts} attempts"
                 )
         return None
 
@@ -1294,7 +1235,7 @@ class GitHubClient:
 
         results = {}
         missing_urls: List[str] = []
-        total_batches = (len(pr_refs) + GITHUB_GRAPHQL_BATCH_SIZE - 1) // GITHUB_GRAPHQL_BATCH_SIZE
+        total_batches = (len(pr_refs) + self.batch_size - 1) // self.batch_size
         logger.info(f"Fetching {len(pr_refs)} PRs in {total_batches} GraphQL batch(es)")
 
         async def fetch_batch(batch: List[PRRef], batch_num: int) -> None:
@@ -1352,13 +1293,12 @@ class GitHubClient:
                         )
 
         # Run batches concurrently: _post_graphql bounds actual requests
-        # with GITHUB_MAX_CONCURRENT_REQUESTS, and keeping batches at
-        # GITHUB_GRAPHQL_BATCH_SIZE keeps each query inside the gateway
-        # timeout.
+        # with the configured concurrency, and keeping batches at the
+        # configured size keeps each query inside the gateway timeout.
         batches = [
-            (batch_start // GITHUB_GRAPHQL_BATCH_SIZE + 1,
-             pr_refs[batch_start:batch_start + GITHUB_GRAPHQL_BATCH_SIZE])
-            for batch_start in range(0, len(pr_refs), GITHUB_GRAPHQL_BATCH_SIZE)
+            (batch_start // self.batch_size + 1,
+             pr_refs[batch_start:batch_start + self.batch_size])
+            for batch_start in range(0, len(pr_refs), self.batch_size)
         ]
         await asyncio.gather(*(fetch_batch(batch, num) for num, batch in batches))
 
@@ -1385,7 +1325,13 @@ class StatusDataGatherer:
     def __init__(self, config: GatherConfig):
         self.config = config
         self.jira = JiraClient(config.jira_url, config.jira_token, config.jira_username)
-        self.github = GitHubClient(config.github_token)
+        self.github = GitHubClient(
+            config.github_token,
+            batch_size=config.github_batch_size,
+            retry_attempts=config.github_retry_attempts,
+            retry_delay_seconds=config.github_retry_delay_seconds,
+            max_concurrent_requests=config.github_max_concurrent_requests,
+        )
 
     def _build_root_jql(self) -> str:
         """Build JQL to find root issues.
@@ -2188,6 +2134,7 @@ class StatusDataGatherer:
                 "missing_prs": missing_for_issue,
                 "events_in_window": events_in_window,
                 "events_in_window_complete": events_in_window_complete,
+                "schema_version": MANIFEST_SCHEMA_VERSION,
             }
 
             # Write issue file
@@ -2212,6 +2159,7 @@ class StatusDataGatherer:
 
         # Build manifest
         manifest = {
+            "schema_version": MANIFEST_SCHEMA_VERSION,
             "generated_at": datetime.now().isoformat(),
             "config": {
                 "project": self.config.project,
@@ -2240,177 +2188,3 @@ class StatusDataGatherer:
         logger.info(f"Output: {len(issue_entries)} issue files + manifest.json")
 
         return manifest
-
-
-# =============================================================================
-# CLI
-# =============================================================================
-
-def get_env_var(name: str, default: Optional[str] = None, required: bool = True, alternatives: Optional[List[str]] = None) -> Optional[str]:
-    """Get environment variable, with optional alternative names."""
-    value = os.environ.get(name, default)
-
-    # Try alternatives if primary not found
-    if not value and alternatives:
-        for alt in alternatives:
-            value = os.environ.get(alt)
-            if value:
-                logger.debug(f"Using {alt} instead of {name}")
-                break
-
-    if required and not value:
-        alt_msg = f" (or {', '.join(alternatives)})" if alternatives else ""
-        print(f"Error: Environment variable {name}{alt_msg} is not set", file=sys.stderr)
-        sys.exit(1)
-    return value
-
-
-def get_github_token() -> str:
-    """Get GitHub token from environment or gh CLI."""
-    # Try environment first
-    token = os.environ.get("GITHUB_TOKEN")
-    if token:
-        logger.debug("Using GITHUB_TOKEN from environment")
-        return token
-
-    # Fall back to gh CLI
-    try:
-        result = subprocess.run(
-            ["gh", "auth", "token"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        token = result.stdout.strip()
-        if token:
-            logger.debug("Using token from 'gh auth token'")
-            return token
-    except subprocess.CalledProcessError as e:
-        logger.warning(f"Failed to get token from gh CLI: {e}")
-    except FileNotFoundError:
-        logger.warning("gh CLI not found")
-
-    print("Error: GITHUB_TOKEN not set and 'gh auth token' failed", file=sys.stderr)
-    sys.exit(1)
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="Gather Jira and GitHub data for weekly status updates",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  %(prog)s --project OCPSTRAT
-  %(prog)s --project OCPSTRAT --component "Control Plane" --verbose
-  %(prog)s --project OCPSTRAT --days 14 --output-dir .work/status --debug
-
-Environment Variables:
-  JIRA_URL              Jira server URL (default: https://redhat.atlassian.net)
-  JIRA_API_TOKEN        Atlassian API token (required)
-  JIRA_USERNAME         Atlassian account email (required)
-  GITHUB_TOKEN          GitHub personal access token (required)
-        """,
-    )
-
-    parser.add_argument("--project", help="Jira project key (e.g., OCPSTRAT); required unless --jql or --issue is given")
-    parser.add_argument("--component", help="Filter by component name")
-    parser.add_argument("--label", help="Filter by label")
-    parser.add_argument("--days", type=int, default=7, help="Number of days to look back (default: 7)")
-    parser.add_argument("--start-date", help="Start date (YYYY-MM-DD), overrides --days")
-    parser.add_argument("--end-date", help="End date (YYYY-MM-DD), defaults to today")
-    parser.add_argument("--output-dir", default=".work/weekly-status", help="Output directory")
-    parser.add_argument("--status-field", default="customfield_10814", help="Status Summary field ID")
-    parser.add_argument("--assignee", action="append", dest="assignees", help="Filter by assignee")
-    parser.add_argument("--exclude-assignee", action="append", dest="excluded_assignees", help="Exclude assignee")
-    parser.add_argument("--jql",
-                        help="Custom JQL selecting root issues; used verbatim and overrides "
-                             "--project/--component/--label/--assignee/--exclude-assignee")
-    parser.add_argument("--issue", action="append", dest="issue_keys",
-                        help="Fetch specific issue keys only (bypasses project/component/label/jql filters)")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose output (INFO level)")
-    parser.add_argument("--debug", action="store_true", help="Enable debug output (DEBUG level)")
-
-    args = parser.parse_args()
-
-    if not (args.project or args.jql or args.issue_keys):
-        parser.error("one of --project, --jql, or --issue is required")
-
-    # Setup logging based on verbosity flags
-    setup_logging(verbose=args.verbose, debug=args.debug)
-
-    # Calculate date range
-    if args.end_date:
-        end_date = date.fromisoformat(args.end_date)
-    else:
-        end_date = date.today()
-
-    if args.start_date:
-        start_date = date.fromisoformat(args.start_date)
-    else:
-        start_date = end_date - timedelta(days=args.days)
-
-    # Build output directory with date
-    output_dir = Path(args.output_dir) / end_date.isoformat()
-
-    # Get credentials
-    jira_url = get_env_var("JIRA_URL", default="https://redhat.atlassian.net", required=False)
-    jira_token = get_env_var("JIRA_API_TOKEN")
-    jira_username = get_env_var("JIRA_USERNAME", required=True)
-    github_token = get_github_token()
-
-    config = GatherConfig(
-        project=args.project,
-        component=args.component,
-        label=args.label,
-        jira_url=jira_url,
-        jira_token=jira_token,
-        jira_username=jira_username,
-        github_token=github_token,
-        output_dir=output_dir,
-        date_range=DateRange(start=start_date, end=end_date),
-        status_summary_field=args.status_field,
-        assignees=args.assignees or [],
-        excluded_assignees=args.excluded_assignees or [],
-        issue_keys=args.issue_keys or [],
-        jql=args.jql,
-    )
-
-    # Always print header to stderr (regardless of log level)
-    print("=" * 60, file=sys.stderr)
-    print("Status Data Gatherer", file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-    print(f"Project: {config.project}", file=sys.stderr)
-    print(f"Component: {config.component or 'All'}", file=sys.stderr)
-    print(f"Date range: {start_date} to {end_date}", file=sys.stderr)
-    print(f"Output: {output_dir}", file=sys.stderr)
-    print(f"Mode: {'async (aiohttp)' if HAS_AIOHTTP else 'sync (requests)'}", file=sys.stderr)
-    print(f"Log level: {'DEBUG' if args.debug else 'INFO' if args.verbose else 'WARNING'}", file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-    print("", file=sys.stderr)
-
-    logger.debug(f"Full config: project={config.project}, component={config.component}, "
-                 f"label={config.label}, jql={config.jql}, assignees={config.assignees}, "
-                 f"excluded={config.excluded_assignees}")
-
-    gatherer = StatusDataGatherer(config)
-    manifest = asyncio.run(gatherer.gather())
-
-    # Always print summary to stderr
-    print("", file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-    print("Summary", file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-    print(f"Issues: {manifest['stats']['total_issues']}", file=sys.stderr)
-    print(f"Descendants: {manifest['stats']['total_descendants']}", file=sys.stderr)
-    print(f"PRs: {manifest['stats']['total_prs']}", file=sys.stderr)
-    print(f"Jira requests: {manifest['stats']['jira_requests']}", file=sys.stderr)
-    print(f"Duration: {manifest['stats']['fetch_duration_seconds']}s", file=sys.stderr)
-    print(f"Output: {output_dir}", file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-
-    # Output manifest to stdout for piping
-    print(json.dumps(manifest, indent=2))
-
-
-if __name__ == "__main__":
-    main()

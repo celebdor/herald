@@ -9,8 +9,6 @@ semantics).
 """
 
 import json
-import os
-import sys
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
@@ -18,12 +16,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
-# The gatherer is bundled as package data and run as a subprocess, so its
-# directory is not on sys.path by default.
-_SCRIPTS = Path(__file__).resolve().parent.parent / "src/herald/status_analysis/scripts"
-sys.path.insert(0, str(_SCRIPTS))
-
-import gather_status_data as g  # noqa: E402
+from herald.status_analysis import gatherer as g
 
 
 def make_gatherer(
@@ -54,24 +47,48 @@ def synthetic_changelog(count: int) -> list:
     ]
 
 
-class EnvOverrideTests(unittest.TestCase):
-    """GitHub tuning knobs can be overridden from the environment."""
+class GatherConfigTests(unittest.TestCase):
+    """GitHub tuning is carried on GatherConfig, not the environment."""
 
-    def test_positive_int_override(self) -> None:
-        with mock.patch.dict(os.environ, {"HERALD_TEST_TUNING": "7"}):
-            self.assertEqual(g._env_positive_int("HERALD_TEST_TUNING", 3), 7)
+    def test_client_uses_configured_tuning(self) -> None:
+        config = g.GatherConfig(
+            project="TEST",
+            jira_url="https://test.atlassian.net",
+            jira_token="token",
+            jira_username="user",
+            github_token="token",
+            output_dir=Path(tempfile.mkdtemp()),
+            date_range=g.DateRange(
+                start=date(2026, 2, 1), end=date(2026, 2, 7)
+            ),
+            github_batch_size=5,
+            github_retry_attempts=4,
+            github_retry_delay_seconds=2,
+            github_max_concurrent_requests=3,
+        )
+        gatherer = g.StatusDataGatherer(config)
+        self.assertEqual(gatherer.github.batch_size, 5)
+        self.assertEqual(gatherer.github.retry_attempts, 4)
+        self.assertEqual(gatherer.github.retry_delay_seconds, 2)
 
-    def test_unset_uses_default(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(g._env_positive_int("HERALD_TEST_TUNING", 3), 3)
-
-    def test_invalid_or_non_positive_uses_default(self) -> None:
-        for raw in ("nope", "0", "-2", ""):
-            with mock.patch.dict(os.environ, {"HERALD_TEST_TUNING": raw}):
-                with mock.patch("sys.stderr"):
-                    self.assertEqual(
-                        g._env_positive_int("HERALD_TEST_TUNING", 3), 3
-                    )
+    def test_defaults(self) -> None:
+        config = g.GatherConfig(
+            project="TEST",
+            jira_url="https://test.atlassian.net",
+            jira_token="token",
+            jira_username="user",
+            github_token="token",
+            output_dir=Path(tempfile.mkdtemp()),
+            date_range=g.DateRange(
+                start=date(2026, 2, 1), end=date(2026, 2, 7)
+            ),
+        )
+        self.assertEqual(
+            config.github_batch_size, g.DEFAULT_GITHUB_GRAPHQL_BATCH_SIZE
+        )
+        self.assertEqual(
+            config.github_retry_attempts, g.DEFAULT_GITHUB_RETRY_ATTEMPTS
+        )
 
 
 class DescendantBfsTests(unittest.IsolatedAsyncioTestCase):
@@ -988,7 +1005,7 @@ class PrBatchConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     """Batches run concurrently but each still owns its own results."""
 
     def make_client(self, fail_marker=None):
-        client = g.GitHubClient("token")
+        client = g.GitHubClient("token", batch_size=5)
 
         async def fake_post(session, query, context=""):
             if fail_marker and fail_marker in query:
@@ -1011,16 +1028,14 @@ class PrBatchConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_all_batches_merge(self) -> None:
         client = self.make_client()
-        with mock.patch.object(g, "GITHUB_GRAPHQL_BATCH_SIZE", 5):
-            results, missing = await client.get_prs_batch(None, self.refs(12))
+        results, missing = await client.get_prs_batch(None, self.refs(12))
 
         self.assertEqual(len(results), 12)
         self.assertEqual(missing, [])
 
     async def test_failed_batch_marks_only_its_refs_missing(self) -> None:
         client = self.make_client(fail_marker="number: 7)")
-        with mock.patch.object(g, "GITHUB_GRAPHQL_BATCH_SIZE", 5):
-            results, missing = await client.get_prs_batch(None, self.refs(12))
+        results, missing = await client.get_prs_batch(None, self.refs(12))
 
         self.assertEqual(len(results), 7)
         self.assertEqual(

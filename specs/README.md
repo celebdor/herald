@@ -12,7 +12,6 @@ cache boundary, or publication outcome.
 
 The initial baseline is `main` at `4a65b39` (publication fix #7 merged).
 Draft validation in [PR #8](https://github.com/celebdor/herald/pull/8) is described
-as a proposed contract change until merged. The external gathering script and
-reporting rules can vary with the configured status-analysis checkout; these
-specs document Herald's interface to them rather than claiming a fixed upstream
-implementation.
+as a proposed contract change until merged. The gatherer and reporting rules
+are bundled in this repository (absorbed from ai-helpers; see `NOTICE`), so
+these specs describe Herald's own implementation.
