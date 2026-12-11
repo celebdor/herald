@@ -1,0 +1,16 @@
+Herald includes code and documentation derived from the status-analysis
+skill in openshift-eng/ai-helpers:
+
+    https://github.com/openshift-eng/ai-helpers
+    plugins/jira/skills/status-analysis/
+
+Both projects are licensed under the Apache License, Version 2.0. The
+derived files are:
+
+    src/herald/status_analysis/scripts/gather_status_data.py
+    src/herald/status_analysis/scripts/adf.py
+    src/herald/status_analysis/activity-analysis.md
+    src/herald/status_analysis/formatting.md
+    tests/test_gather_status_data.py
+
+Herald evolves these files independently of upstream.

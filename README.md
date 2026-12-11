@@ -243,9 +243,8 @@ The helper prints configuration suggestions; it does not edit your preferences.
 An exact field ID takes precedence over substring matches. Custom field IDs
 vary between Jira installations, so use the IDs returned by your own instance.
 
-Herald passes `[gather]` values to `gather_status_data.py` as `GITHUB_*`
-environment variables, so they take effect without editing the ai-helpers
-checkout. A gatherer that predates these overrides simply ignores them.
+Herald passes `[gather]` values to its bundled `gather_status_data.py` as
+`GITHUB_*` environment variables.
 
 ### Profiles (shorthand arguments)
 
@@ -303,18 +302,20 @@ How profiles are applied:
 
 ### Reporting rules (status-analysis skill)
 
-Herald's R/Y/G analysis and output format come from the `status-analysis`
-skill in [openshift-eng/ai-helpers](https://github.com/openshift-eng/ai-helpers).
-It is resolved in this order:
+Herald bundles the gatherer and the R/Y/G methodology it uses, derived from
+the `status-analysis` skill in
+[openshift-eng/ai-helpers](https://github.com/openshift-eng/ai-helpers) and
+adapted in this repository (see [NOTICE](NOTICE)). They ship inside the
+package, so a first run needs no network access and no `git`. Resolution
+order:
 
 1. `[jira] skills_dir` in `prefs.toml` (explicit override)
 2. `HERALD_SKILLS_DIR` environment variable
-3. A previously auto-fetched copy in the platform data directory
-4. A repo-relative path (when running from a source checkout)
-5. Auto `git clone` of `openshift-eng/ai-helpers` into the data directory
+3. The bundled copy inside the herald package
 
-Point `skills_dir` at your own fork or internal copy to standardize reporting
-rules across teams.
+`skills_dir` and `HERALD_SKILLS_DIR` remain available for point-in-time
+experiments, but the bundled copy is the supported default; no clone or
+data-directory fallback is attempted.
 
 ## Usage
 
@@ -399,5 +400,6 @@ src/herald/
 ├── gather.py     # Data gathering subprocess, issue processing, batch drafting
 ├── jira.py       # Jira API: auth, ADF conversion, field updates
 ├── agent.py      # Coding agent (Claude Code / OpenCode) integration
-└── app.py        # Textual TUI: ReviewScreen and StatusUpdateApp
+├── app.py        # Textual TUI: ReviewScreen and StatusUpdateApp
+└── status_analysis/  # Bundled gatherer + R/Y/G methodology (see NOTICE)
 ```
