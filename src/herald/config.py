@@ -94,6 +94,17 @@ def resolve_columns(columns) -> list[ReviewColumn]:
     if len({column.key for column in resolved}) != len(resolved):
         raise ValueError("[tui] columns must not contain duplicate names or field references")
     return resolved
+def _coerce_optional_positive_int(value: object, key: str) -> Optional[int]:
+    """Return a positive integer, or None to use the gatherer's default."""
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    print(
+        f"Warning: invalid {key}={value!r}; using the gatherer's default",
+        file=sys.stderr,
+    )
+    return None
 
 
 @dataclass
@@ -118,6 +129,12 @@ class UserPrefs:
         if not isinstance(field_id, str) or not _FIELD_ID_RE.fullmatch(field_id):
             raise ValueError("[jira] target_version_field must be a Jira field ID")
         self.target_version_field = field_id
+    # GitHub gather tuning. None means "use the gatherer's default"; values
+    # are passed to gather_status_data.py as environment overrides.
+    github_batch_size: Optional[int] = None
+    github_retry_attempts: Optional[int] = None
+    github_retry_delay_seconds: Optional[int] = None
+    github_max_concurrent_requests: Optional[int] = None
 
 
 def load_prefs(path: Optional[Path] = None) -> UserPrefs:
@@ -134,6 +151,7 @@ def load_prefs(path: Optional[Path] = None) -> UserPrefs:
     tui = data.get("tui", {})
     if not isinstance(tui, dict):
         raise ValueError("[tui] must be a table")
+    gather = data.get("gather", {})
     return UserPrefs(
         model=llm.get("model", "claude-sonnet-5"),
         max_tokens=_coerce_max_tokens(llm.get("max_tokens")),
@@ -144,6 +162,20 @@ def load_prefs(path: Optional[Path] = None) -> UserPrefs:
         profiles=data.get("profiles", {}),
         columns=tui.get("columns", list(DEFAULT_COLUMNS)),
         target_version_field=jira.get("target_version_field", "customfield_10855"),
+        github_batch_size=_coerce_optional_positive_int(
+            gather.get("github_batch_size"), "[gather].github_batch_size"
+        ),
+        github_retry_attempts=_coerce_optional_positive_int(
+            gather.get("github_retry_attempts"), "[gather].github_retry_attempts"
+        ),
+        github_retry_delay_seconds=_coerce_optional_positive_int(
+            gather.get("github_retry_delay_seconds"),
+            "[gather].github_retry_delay_seconds",
+        ),
+        github_max_concurrent_requests=_coerce_optional_positive_int(
+            gather.get("github_max_concurrent_requests"),
+            "[gather].github_max_concurrent_requests",
+        ),
     )
 
 

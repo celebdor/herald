@@ -124,6 +124,15 @@ target_version_field = "customfield_10855"
 [tui]
 columns = ["key", "summary", "target_version", "color", "action"]
 
+[gather]
+# GitHub API tuning for the status-analysis gatherer. Unset values keep the
+# gatherer's defaults. Lower github_batch_size if a run loses PRs to GitHub
+# gateway timeouts; raise retries on flaky networks.
+# github_batch_size = 10
+# github_retry_attempts = 3
+# github_retry_delay_seconds = 5
+# github_max_concurrent_requests = 5
+
 [profiles.my-team]
 project = "MYPROJ"
 component = "My Component"
@@ -233,6 +242,10 @@ columns = [
 The helper prints configuration suggestions; it does not edit your preferences.
 An exact field ID takes precedence over substring matches. Custom field IDs
 vary between Jira installations, so use the IDs returned by your own instance.
+
+Herald passes `[gather]` values to `gather_status_data.py` as `GITHUB_*`
+environment variables, so they take effect without editing the ai-helpers
+checkout. A gatherer that predates these overrides simply ignores them.
 
 ### Profiles (shorthand arguments)
 
