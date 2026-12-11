@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -14,8 +13,8 @@ from typing import Optional
 import tomllib
 
 
-_SKILL_DIR_REL = Path("plugins/jira/skills/status-analysis")
-_AI_HELPERS_REPO = "https://github.com/openshift-eng/ai-helpers"
+# Bundled status-analysis gatherer and methodology (absorbed from ai-helpers).
+_STATUS_ANALYSIS_REL = Path("status_analysis")
 
 # Output ceiling per API call. Gateway models that emit reasoning tokens spend
 # this same budget on thinking, so leave ample room above the ~100-200 token
@@ -300,15 +299,9 @@ def _save_cache_meta(args, date_dir: Path) -> None:
 
 # ─── Path Resolution ─────────────────────────────────────────────────────────
 
-def _get_data_dir() -> Path:
-    """Return the platform-appropriate user data directory for this app."""
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA", os.path.expanduser("~"))
-    elif sys.platform == "darwin":
-        base = os.path.expanduser("~/Library/Application Support")
-    else:
-        base = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
-    return Path(base) / "herald"
+def bundled_skills_dir() -> Path:
+    """Return the status-analysis directory shipped with herald."""
+    return Path(__file__).resolve().parent / _STATUS_ANALYSIS_REL
 
 
 def _get_state_dir() -> Path:
@@ -322,47 +315,15 @@ def _get_state_dir() -> Path:
     return Path(base) / "herald"
 
 
-def _fetch_ai_helpers(data_dir: Path) -> Path:
-    """Clone ai-helpers into data_dir and return the resolved skills dir."""
-    import shutil
-    if not shutil.which("git"):
-        raise RuntimeError(
-            "Skills directory not found and 'git' is unavailable to fetch it.\n"
-            "Install git, or set [jira] skills_dir in prefs.toml, or set\n"
-            "HERALD_SKILLS_DIR."
-        )
-    data_dir.mkdir(parents=True, exist_ok=True)
-    repo_dir = data_dir / "ai-helpers"
-    print(f"Fetching ai-helpers to {repo_dir} ...", file=sys.stderr)
-    subprocess.run(
-        ["git", "clone", "--depth=1", _AI_HELPERS_REPO, str(repo_dir)],
-        check=True,
-    )
-    skills_dir = repo_dir / _SKILL_DIR_REL
-    if not skills_dir.exists():
-        raise FileNotFoundError(f"Expected skills dir not found after clone: {skills_dir}")
-    return skills_dir
-
-
-def _find_repo_skills_dir() -> Optional[Path]:
-    """Walk up from this file to find the skills dir in a source tree."""
-    d = Path(__file__).resolve().parent
-    for _ in range(10):
-        d = d.parent
-        candidate = d / _SKILL_DIR_REL
-        if candidate.exists():
-            return candidate
-    return None
-
-
 def find_skills_dir(prefs: Optional[UserPrefs] = None) -> Path:
-    """Resolve the status-analysis skills directory using a multi-step search.
+    """Return the bundled status-analysis dir, unless explicitly overridden.
 
     1. [jira] skills_dir in prefs.toml (explicit override)
-    2. HERALD_SKILLS_DIR env var
-    3. Platform data dir — previously auto-fetched copy
-    4. Repo-relative path (when running directly from the source tree)
-    5. Auto git-clone of openshift-eng/ai-helpers into the data directory
+    2. HERALD_SKILLS_DIR environment variable
+    3. The copy bundled inside the herald package
+
+    There is no clone or data-dir fallback: the gatherer and methodology
+    ship with herald, so a first run needs neither network access nor git.
     """
     if prefs and prefs.skills_dir:
         p = Path(prefs.skills_dir).expanduser()
@@ -377,15 +338,12 @@ def find_skills_dir(prefs: Optional[UserPrefs] = None) -> Path:
             return p
         raise FileNotFoundError(f"HERALD_SKILLS_DIR not found: {p}")
 
-    cached = _get_data_dir() / "ai-helpers" / _SKILL_DIR_REL
-    if cached.exists():
-        return cached
-
-    dev = _find_repo_skills_dir()
-    if dev:
-        return dev
-
-    return _fetch_ai_helpers(_get_data_dir())
+    bundled = bundled_skills_dir()
+    if not bundled.exists():
+        raise FileNotFoundError(
+            f"Bundled status-analysis dir not found: {bundled}"
+        )
+    return bundled
 
 
 def find_scripts_dir(prefs: Optional[UserPrefs] = None) -> Path:
