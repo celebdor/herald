@@ -1196,7 +1196,7 @@ class ReviewScreen(Screen):
             date_dir, manifest = await run_gather(
                 self.scripts_dir, self.args,
                 self.args.output_dir if hasattr(self.args, "output_dir") else ".work/weekly-status",
-                refresh=True, issue_keys=[key],
+                refresh=True, issue_keys=[key], prefs=self.prefs,
             )
 
             self.date_dir = date_dir
@@ -1260,7 +1260,7 @@ class ReviewScreen(Screen):
             output_dir = getattr(self.args, "output_dir", ".work/weekly-status")
             date_dir, manifest = await run_gather(
                 self.scripts_dir, self.args, output_dir,
-                refresh=True,
+                refresh=True, prefs=self.prefs,
             )
             self.date_dir = date_dir
             self._update_issue_metadata(manifest["issues"])
@@ -1504,6 +1504,7 @@ class StatusUpdateApp(App):
                 self.scripts_dir, args, args.output_dir,
                 line_callback=_gather_log,
                 refresh=refresh,
+                prefs=prefs,
             )
             issue_count = len(manifest["issues"])
             self._log(f"[green]✓[/green] Gathered {issue_count} issues")

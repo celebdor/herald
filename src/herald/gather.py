@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -13,7 +14,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import pyadf
 
 from .config import (
-    DEFAULT_MAX_TOKENS, _find_cached_gather, _get_state_dir, _save_cache_meta,
+    DEFAULT_MAX_TOKENS, UserPrefs, _find_cached_gather, _get_state_dir,
+    _save_cache_meta,
 )
 from .llm import (
     TokenUsage, TruncatedResponseError, call_with_truncation_retry, draft_ryg,
@@ -179,6 +181,7 @@ async def run_gather(
     line_callback=None,
     refresh: bool = False,
     issue_keys: Optional[list[str]] = None,
+    prefs: Optional[UserPrefs] = None,
 ) -> tuple:
     """Run gather_status_data.py and return (date_dir, manifest).
 
@@ -187,9 +190,14 @@ async def run_gather(
     line_callback, if provided, is called with each stderr line as it arrives.
     date_dir is reconstructed from the manifest's date_range.end field.
     When issue_keys is provided, only those specific issues are gathered.
+    prefs, when given, overrides the gatherer's GitHub tuning knobs.
     """
     if not refresh:
         cached = _find_cached_gather(args)
+        if cached and not cached[1].get("issues"):
+            # An empty gather holds no status data; serving it from cache
+            # would keep suppressing a real run for the rest of the day.
+            cached = None
         if cached:
             date_dir, cached_manifest = cached
             if line_callback:
@@ -228,10 +236,27 @@ async def run_gather(
     for key in (issue_keys or []):
         cmd.extend(["--issue", key])
 
+    # Pass GitHub tuning from prefs as environment overrides. Unset values
+    # stay out of the environment so the gatherer's own defaults apply.
+    env = os.environ.copy()
+    if prefs is not None:
+        overrides = {
+            "GITHUB_GRAPHQL_BATCH_SIZE": prefs.github_batch_size,
+            "GITHUB_RETRY_ATTEMPTS": prefs.github_retry_attempts,
+            "GITHUB_RETRY_DELAY_SECONDS": prefs.github_retry_delay_seconds,
+            "GITHUB_MAX_CONCURRENT_REQUESTS": prefs.github_max_concurrent_requests,
+        }
+        env.update({
+            name: str(value)
+            for name, value in overrides.items()
+            if value is not None
+        })
+
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
 
     stderr_lines: list = []
@@ -252,6 +277,20 @@ async def run_gather(
     new_manifest = json.loads(stdout_bytes.decode())
     end_date = new_manifest["config"]["date_range"]["end"]
     date_dir = Path(output_dir) / end_date
+
+    if not issue_keys and not new_manifest.get("issues"):
+        # A successful exit with zero issues carries no status data. Do
+        # not persist or cache it as a completed gather; the next run
+        # should try again rather than replay an empty result.
+        message = (
+            "Warning: gather returned no issues; not caching this empty "
+            "result (check the JQL, project, and date range)"
+        )
+        if line_callback:
+            await line_callback(message)
+        else:
+            print(message, file=sys.stderr)
+        return date_dir, new_manifest
 
     # Stamp the completed gather so later cached sessions can distinguish a
     # known capture time from legacy manifests that predate this field.
@@ -327,6 +366,43 @@ def is_significant(data: dict) -> bool:
         if pr.get("activity_summary", {}).get("reviews_in_range"):
             return True
     return False
+
+
+def _data_coverage(data: dict) -> dict:
+    """Summarize what the gatherer could not collect for this issue.
+
+    The gatherer records incomplete evidence rather than dropping it
+    silently. Pass that through so the LLM can hedge instead of
+    presenting a coverage gap as a quiet or complete week. A missing
+    flag (older gather output) is unknown, not complete.
+    """
+    complete = data.get("events_in_window_complete")
+    if not isinstance(complete, bool):
+        complete = None
+
+    missing_raw = data.get("missing_prs")
+    missing_prs = (
+        [url for url in missing_raw if isinstance(url, str)]
+        if isinstance(missing_raw, list)
+        else []
+    )
+
+    incomplete_activity = []
+    prs = data.get("prs")
+    for pr in (prs if isinstance(prs, list) else []):
+        if not isinstance(pr, dict):
+            continue
+        flags = pr.get("activity_complete")
+        if isinstance(flags, dict) and flags and not all(flags.values()):
+            url = pr.get("url")
+            if isinstance(url, str) and url:
+                incomplete_activity.append(url)
+
+    return {
+        "events_in_window_complete": complete,
+        "missing_prs": missing_prs,
+        "prs_with_incomplete_activity": sorted(set(incomplete_activity)),
+    }
 
 
 def _prune_issue(data: dict, manifest: Optional[dict] = None) -> dict:
@@ -410,6 +486,7 @@ def _prune_issue(data: dict, manifest: Optional[dict] = None) -> dict:
         }
         for pr in data.get("prs", [])
     ]
+    pruned["data_coverage"] = _data_coverage(data)
 
     # Legacy source-specific in-range buckets can be retained as dated events
     # only when they carry the event's own timestamp. Missing dates remain an
