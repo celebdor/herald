@@ -19,9 +19,6 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 [tool.setuptools.package-data]
-herald = [
-    "status_analysis/*.md",
-    "status_analysis/scripts/*.py",
-]
+herald = ["status_analysis/*.md"]
 [dependency-groups]
 dev = ["pytest>=7.0"]

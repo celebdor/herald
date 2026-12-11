@@ -30,7 +30,8 @@ url = "https://redhat.atlassian.net"
 # Falls back to fixVersions when empty. Set to "fixVersions" to use only that field.
 target_version_field = "customfield_10855"
 # The gatherer and R/Y/G methodology are bundled with herald; no clone is
-# performed. skills_dir optionally overrides that copy for experiments:
+# performed. skills_dir optionally overrides the methodology documents (not
+# the gatherer code) for experiments:
 #   1. skills_dir here
 #   2. HERALD_SKILLS_DIR env var
 #   3. The bundled copy inside the herald package
@@ -61,11 +62,10 @@ columns = ["key", "summary", "target_version", "color", "action"]
 # Hiding target_version and all custom fields disables these extra lookups.
 
 [gather]
-# GitHub API tuning, passed to the status-analysis gatherer as environment
-# overrides. Unset values keep the gatherer's defaults (batch size 10,
-# 3 retry attempts, 5s base delay, 5 concurrent requests). Lower the batch
-# size if runs lose PRs to GitHub gateway timeouts; raise retries on flaky
-# networks.
+# GitHub API tuning for the bundled gatherer. Unset values keep its defaults
+# (batch size 10, 3 retry attempts, 5s base delay, 5 concurrent requests).
+# Lower the batch size if runs lose PRs to GitHub gateway timeouts; raise
+# retries on flaky networks.
 # github_batch_size = 10
 # github_retry_attempts = 3
 # github_retry_delay_seconds = 5

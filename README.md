@@ -243,8 +243,8 @@ The helper prints configuration suggestions; it does not edit your preferences.
 An exact field ID takes precedence over substring matches. Custom field IDs
 vary between Jira installations, so use the IDs returned by your own instance.
 
-Herald passes `[gather]` values to its bundled `gather_status_data.py` as
-`GITHUB_*` environment variables.
+Herald passes `[gather]` values to the bundled gatherer's configuration;
+they are not environment variables.
 
 ### Profiles (shorthand arguments)
 
@@ -305,17 +305,18 @@ How profiles are applied:
 Herald bundles the gatherer and the R/Y/G methodology it uses, derived from
 the `status-analysis` skill in
 [openshift-eng/ai-helpers](https://github.com/openshift-eng/ai-helpers) and
-adapted in this repository (see [NOTICE](NOTICE)). They ship inside the
-package, so a first run needs no network access and no `git`. Resolution
-order:
+adapted in this repository (see [NOTICE](NOTICE)). The gatherer runs
+in-process and the methodology ships inside the package, so a first run needs
+no network access and no `git`.
+
+The methodology documents resolve in this order:
 
 1. `[jira] skills_dir` in `prefs.toml` (explicit override)
 2. `HERALD_SKILLS_DIR` environment variable
 3. The bundled copy inside the herald package
 
 `skills_dir` and `HERALD_SKILLS_DIR` remain available for point-in-time
-experiments, but the bundled copy is the supported default; no clone or
-data-directory fallback is attempted.
+methodology experiments; they do not affect the gatherer code.
 
 ## Usage
 
@@ -348,8 +349,10 @@ herald --project OCPSTRAT --start-date 2026-08-01 --end-date 2026-08-15
 herald fields "target version" --issue OCPSTRAT-2666
 ```
 
-Gathered Jira/GitHub evidence defaults to `.work/weekly-status` and can be
-changed with `--output-dir`. Drafts and their input fingerprints are stored
+Gathered Jira/GitHub evidence defaults to the platform data directory
+(`$XDG_DATA_HOME/herald/weekly-status` or `~/.local/share/herald/weekly-status`
+on Linux) and can be changed with `--output-dir`. Drafts and their input
+fingerprints are stored
 separately under the platform state directory (`$XDG_STATE_HOME/herald`
 or `~/.local/state/herald` on Linux). `--redraft` skips saved drafts while
 allowing Herald to reuse the gathered-data cache; combine it with `--refresh`
@@ -397,7 +400,7 @@ src/herald/
 ├── config.py     # UserPrefs, path resolution, caching
 ├── fields.py     # Field discovery, value previews, column config suggestions
 ├── llm.py        # LLM client, cost tracking, drafting, system prompt
-├── gather.py     # Data gathering subprocess, issue processing, batch drafting
+├── gather.py     # Data gathering orchestration, issue processing, batch drafting
 ├── jira.py       # Jira API: auth, ADF conversion, field updates
 ├── agent.py      # Coding agent (Claude Code / OpenCode) integration
 ├── app.py        # Textual TUI: ReviewScreen and StatusUpdateApp

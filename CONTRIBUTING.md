@@ -100,7 +100,8 @@ full design):
    parameters (project, component, label, assignees, exclusions, days,
    explicit date range), and the entry is only considered fresh if the meta
    file's mtime falls on the current UTC day. The file stores the `date_dir`
-   of the gathered data (`.work/weekly-status/<end-date>` by default).
+   of the gathered data (`$XDG_DATA_HOME/herald/weekly-status/<end-date>`, or
+   `~/.local/share/herald/weekly-status/<end-date>` on Linux, by default).
 2. **Draft cache** — `~/.local/state/herald/drafts/<id>/<date>/drafts.json`,
    reused automatically whenever the fingerprint of the pruned input for an
    issue is unchanged. Draft reuse has no expiry — only changed inputs
@@ -124,9 +125,10 @@ screen appears without any network or LLM calls.
 
 Caveats:
 
-- Run from the same working directory as the original run. `date_dir` is
-  stored relative to where Herald was launched, and the draft cache is keyed
-  by the resolved output-directory path.
+- A relative `--output-dir` is resolved against the launch directory, so
+  re-runs must start from the same place. The default XDG data path is
+  absolute and has no such constraint; the draft cache is keyed by the
+  resolved output-directory path.
 - The evidence is still from the original gather date — the reporting window
   and any temporal framing in drafts reflect that day, not today.
 - Use `--redraft` if you want to regenerate drafts (LLM calls) while keeping
@@ -134,16 +136,12 @@ Caveats:
 
 ## Testing a worktree checkout against existing data
 
-When developing in a git worktree, `.work/` and the draft state usually live
-in your main checkout. You can run the worktree's code against them by
-launching from the main checkout root with the worktree's `src/` on
-`PYTHONPATH`:
+Gather output and draft state live in the platform data/state directories, so
+every checkout of the same user shares them. A worktree run therefore sees the
+main checkout's gathered data and drafts without any special setup; pass
+`--output-dir` if you want an isolated data set instead.
 
 ```bash
-cd ~/code/<path>/herald                       # the main checkout, where .work/ lives
-PYTHONPATH=.claude/worktrees/<name>/src uv run python -m herald <args>
+cd ~/code/<path>/herald/.claude/worktrees/<name>
+uv run herald <args>
 ```
-
-Herald resolves the gather output and draft state relative to the current
-directory, so this reuses the main checkout's caches while executing the
-worktree's code.

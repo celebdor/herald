@@ -106,13 +106,10 @@ def test_fields_does_not_start_report(monkeypatch):
     monkeypatch.setattr(cli, "load_prefs", lambda _: UserPrefs())
     handler = AsyncMock()
     monkeypatch.setattr(cli, "show_fields", handler)
-    scripts = MagicMock(side_effect=AssertionError("must not resolve scripts"))
     app = MagicMock(side_effect=AssertionError("must not start TUI"))
-    monkeypatch.setattr(cli, "find_scripts_dir", scripts)
     monkeypatch.setattr(cli, "StatusUpdateApp", app)
     asyncio.run(cli.main())
     handler.assert_awaited_once()
-    scripts.assert_not_called()
     app.assert_not_called()
 
 
@@ -135,7 +132,6 @@ def test_fields_rejects_invalid_issue_key(monkeypatch, capsys):
 def test_reporting_command_unchanged(monkeypatch):
     monkeypatch.setattr("sys.argv", ["herald", "--project", "ABC"])
     monkeypatch.setattr(cli, "load_prefs", lambda _: UserPrefs())
-    monkeypatch.setattr(cli, "find_scripts_dir", lambda _: "scripts")
     app = MagicMock()
     app.return_value.run_async = AsyncMock()
     monkeypatch.setattr(cli, "StatusUpdateApp", app)

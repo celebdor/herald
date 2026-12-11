@@ -5,9 +5,11 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -31,7 +33,7 @@ from herald.config import (
     UserPrefs,
     _cache_key,
     bundled_skills_dir,
-    find_scripts_dir,
+    default_output_dir,
     find_skills_dir,
     load_prefs,
 )
@@ -46,6 +48,11 @@ from herald.gather import (
     run_gather,
 )
 from herald.jira import _normalized_adf, get_jira_auth, update_jira_status
+from herald.status_analysis import (
+    MANIFEST_SCHEMA_VERSION,
+    DateRange,
+    GatherConfig,
+)
 from herald.llm import (
     TokenUsage,
     TruncatedResponseError,
@@ -256,6 +263,15 @@ def test_request_changes_api_sends_configured_max_tokens_and_raises_on_truncatio
 
 
 # ─── load_prefs ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin" or os.name == "nt",
+    reason="XDG data dir applies on Linux",
+)
+def test_default_output_dir_uses_xdg_data_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    assert default_output_dir() == str(tmp_path / "herald" / "weekly-status")
 
 
 def test_load_prefs_defaults_when_file_missing(tmp_path):
@@ -830,7 +846,9 @@ def test_batch_draft_distinguishes_quiet_skip_and_missing_data(tmp_path):
     issues = [{"key": "QUIET-1"}, {"key": "MISSING-1"}]
     issue_dir = tmp_path / "issues"
     issue_dir.mkdir()
-    (issue_dir / "QUIET-1.json").write_text(json.dumps({"issue": {}, "prs": []}))
+    (issue_dir / "QUIET-1.json").write_text(
+        json.dumps(_issue_payload("QUIET-1", issue={}))
+    )
     usage = TokenUsage()
     drafts, summaries, failed, outcomes = asyncio.run(
         batch_draft(
@@ -847,7 +865,7 @@ def test_batch_draft_rejects_malformed_llm_output(tmp_path, monkeypatch):
 
     issue_dir = tmp_path / "issues"
     issue_dir.mkdir()
-    (issue_dir / "ABC-1.json").write_text(json.dumps({"issue": {"key": "ABC-1"}}))
+    (issue_dir / "ABC-1.json").write_text(json.dumps(_issue_payload()))
 
     async def malformed(*args, **kwargs):
         return "No status here"
@@ -866,7 +884,7 @@ def test_batch_draft_classifies_llm_failure_separately(tmp_path, monkeypatch):
 
     issue_dir = tmp_path / "issues"
     issue_dir.mkdir()
-    (issue_dir / "ABC-1.json").write_text(json.dumps({"issue": {"key": "ABC-1"}}))
+    (issue_dir / "ABC-1.json").write_text(json.dumps(_issue_payload()))
 
     async def broken(*args, **kwargs):
         raise RuntimeError("offline")
@@ -889,7 +907,7 @@ def test_batch_draft_classifies_truncation_as_draft_failure(tmp_path, monkeypatc
 
     issue_dir = tmp_path / "issues"
     issue_dir.mkdir()
-    (issue_dir / "ABC-1.json").write_text(json.dumps({"issue": {"key": "ABC-1"}}))
+    (issue_dir / "ABC-1.json").write_text(json.dumps(_issue_payload()))
     caps = []
 
     async def truncated(client, model, prompt, summary, usage, *, max_tokens):
@@ -911,7 +929,7 @@ def test_batch_draft_retries_truncation_with_doubled_cap(tmp_path, monkeypatch):
 
     issue_dir = tmp_path / "issues"
     issue_dir.mkdir()
-    (issue_dir / "ABC-1.json").write_text(json.dumps({"issue": {"key": "ABC-1"}}))
+    (issue_dir / "ABC-1.json").write_text(json.dumps(_issue_payload()))
     caps = []
 
     async def truncated_then_ok(client, model, prompt, summary, usage, *, max_tokens):
@@ -943,7 +961,7 @@ def test_batch_draft_retries_truncation_after_prior_failures(tmp_path, monkeypat
 
     issue_dir = tmp_path / "issues"
     issue_dir.mkdir()
-    (issue_dir / "ABC-1.json").write_text(json.dumps({"issue": {"key": "ABC-1"}}))
+    (issue_dir / "ABC-1.json").write_text(json.dumps(_issue_payload()))
     caps = []
 
     async def fail_then_truncate(client, model, prompt, summary, usage, *, max_tokens):
@@ -980,7 +998,7 @@ def test_batch_draft_forwards_max_tokens(tmp_path, monkeypatch):
 
     issue_dir = tmp_path / "issues"
     issue_dir.mkdir()
-    (issue_dir / "ABC-1.json").write_text(json.dumps({"issue": {"key": "ABC-1"}}))
+    (issue_dir / "ABC-1.json").write_text(json.dumps(_issue_payload()))
     seen = {}
 
     async def capture(client, model, prompt, summary, usage, *, max_tokens):
@@ -1083,7 +1101,7 @@ def test_refresh_retries_truncation_with_doubled_cap(tmp_path, monkeypatch):
 
     (tmp_path / "issues").mkdir()
     (tmp_path / "issues" / "ABC-1.json").write_text(
-        json.dumps({"issue": {"key": "ABC-1"}})
+        json.dumps(_issue_payload())
     )
     caps = []
 
@@ -1104,7 +1122,6 @@ def test_refresh_retries_truncation_with_doubled_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "save_draft_input", lambda *args: None)
 
     review = _review_shim(
-        scripts_dir=tmp_path,
         args=SimpleNamespace(output_dir=str(tmp_path / "out")),
         system_prompt="system",
         drafts={},
@@ -1121,7 +1138,7 @@ def test_refresh_reports_failure_after_second_truncation(tmp_path, monkeypatch):
 
     (tmp_path / "issues").mkdir()
     (tmp_path / "issues" / "ABC-1.json").write_text(
-        json.dumps({"issue": {"key": "ABC-1"}})
+        json.dumps(_issue_payload())
     )
 
     async def fake_gather(*args, **kwargs):
@@ -1137,7 +1154,6 @@ def test_refresh_reports_failure_after_second_truncation(tmp_path, monkeypatch):
     )
 
     review = _review_shim(
-        scripts_dir=tmp_path,
         args=SimpleNamespace(output_dir=str(tmp_path / "out")),
         system_prompt="system",
         drafts={},
@@ -1149,7 +1165,7 @@ def test_refresh_reports_failure_after_second_truncation(tmp_path, monkeypatch):
     assert "Refresh failed" in titles
 
 
-# ─── find_scripts_dir / find_skills_dir ──────────────────────────────────────
+# ─── find_skills_dir ─────────────────────────────────────────────────────────
 
 
 def test_find_skills_dir_uses_prefs_skills_dir(tmp_path):
@@ -1182,31 +1198,18 @@ def test_find_skills_dir_uses_bundled_copy(monkeypatch):
     monkeypatch.delenv("HERALD_SKILLS_DIR", raising=False)
     bundled = find_skills_dir()
     assert bundled == bundled_skills_dir()
-    assert (bundled / "scripts" / "gather_status_data.py").is_file()
-    assert (bundled / "scripts" / "adf.py").is_file()
+    assert (bundled / "gatherer.py").is_file()
+    assert (bundled / "adf.py").is_file()
     assert (bundled / "activity-analysis.md").is_file()
     assert (bundled / "formatting.md").is_file()
 
 
-def test_bundled_gatherer_runs(monkeypatch):
-    """The absorbed gatherer must be runnable as a subprocess, offline."""
-    monkeypatch.delenv("HERALD_SKILLS_DIR", raising=False)
-    script = find_scripts_dir() / "gather_status_data.py"
-    result = subprocess.run(
-        [sys.executable, str(script), "--help"],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "--project" in result.stdout
+def test_bundled_gatherer_imports():
+    """The absorbed gatherer is importable core code, not a script."""
+    from herald.status_analysis import GatherConfig, StatusDataGatherer
 
-
-def test_find_scripts_dir_returns_scripts_subdir(tmp_path):
-    fake_skills = tmp_path / "status-analysis"
-    (fake_skills / "scripts").mkdir(parents=True)
-    prefs = UserPrefs(skills_dir=str(fake_skills))
-    assert find_scripts_dir(prefs).name == "scripts"
-    assert find_scripts_dir(prefs).parent == fake_skills
+    assert callable(StatusDataGatherer)
+    assert callable(GatherConfig)
 
 
 # ─── edit_in_editor ──────────────────────────────────────────────────────────
@@ -1260,9 +1263,24 @@ def test_edit_in_editor_returns_none_on_empty_file():
 # ─── _prune_issue / is_significant ───────────────────────────────────────────
 
 
+def _issue_payload(key="ABC-1", **overrides):
+    """Per-issue JSON in the shape the bundled gatherer writes."""
+    data = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "issue": {"key": key},
+        "prs": [],
+        "missing_prs": [],
+        "events_in_window": [],
+        "events_in_window_complete": True,
+    }
+    data.update(overrides)
+    return data
+
+
 def _make_issue_data(**kwargs):
     """Minimal per-issue JSON dict for testing."""
     base = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
         "issue": {
             "key": "ISSUE-1",
             "summary": "Test issue",
@@ -1280,6 +1298,9 @@ def _make_issue_data(**kwargs):
         "changelog_in_range": [],
         "comments_in_range": [],
         "prs": [],
+        "missing_prs": [],
+        "events_in_window": [],
+        "events_in_window_complete": True,
     }
     base.update(kwargs)
     return base
@@ -1320,22 +1341,15 @@ def test_prune_issue_converts_adf_current_status():
     assert isinstance(current_summary, str)
 
 
-def test_prune_issue_strips_bot_comments():
-    data = _make_issue_data()
-    data["comments_in_range"] = [
-        {
-            "date": "2026-08-01T00:00:00",
-            "author_name": "bot",
-            "body": "automated",
-            "is_bot": True,
-        },
-        {
-            "date": "2026-08-01T00:00:00",
-            "author_name": "human",
-            "body": "real comment",
-            "is_bot": False,
-        },
-    ]
+def test_prune_issue_classifies_comment_events():
+    # Bot filtering happens in the gatherer; _prune_issue classifies the
+    # events it is given.
+    data = _make_issue_data(events_in_window=[{
+        "type": "jira_comment",
+        "occurred_at": "2026-08-01T00:00:00",
+        "author": "human",
+        "text": "real comment",
+    }])
     pruned = _prune_issue(data)
     assert len(pruned["undated_activity"]) == 1
     assert pruned["undated_activity"][0]["author"] == "human"
@@ -1395,9 +1409,9 @@ def test_prune_issue_passes_through_coverage_gaps():
     ]
 
 
-def test_prune_issue_coverage_unknown_without_flags():
+def test_prune_issue_coverage_complete():
     coverage = _prune_issue(_make_issue_data())["data_coverage"]
-    assert coverage["events_in_window_complete"] is None
+    assert coverage["events_in_window_complete"] is True
     assert coverage["missing_prs"] == []
     assert coverage["prs_with_incomplete_activity"] == []
 
@@ -1439,7 +1453,7 @@ _FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def test_window_resolution_gatherer_manifest_fixture():
-    # Shape exactly as gather_status_data.py writes it: date-only
+    # Shape exactly as the gatherer writes it: date-only
     # config.date_range, no reporting_window key.
     manifest = json.loads((_FIXTURES / "gatherer_manifest.json").read_text())
 
@@ -1860,68 +1874,53 @@ def test_unknown_profile_name_is_an_error(capsys):
     assert "profile 'typo' not found" in capsys.readouterr().err
 
 
-# ─── run_gather window derivation ────────────────────────────────────────────
+# ─── run_gather (in-process gatherer) ────────────────────────────────────────
 
 
-class _FakeStdoutReader:
-    """Stands in for proc.stdout: one async read() of the whole payload."""
-
-    def __init__(self, data):
-        self._data = data
-
-    async def read(self):
-        return self._data
-
-
-class _FakeStderrStream:
-    """Stands in for proc.stderr: an empty async line stream."""
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        raise StopAsyncIteration
-
-
-class _FakeGatherProc:
-    returncode = 0
-
-    def __init__(self, stdout_bytes):
-        self.stdout = _FakeStdoutReader(stdout_bytes)
-        self.stderr = _FakeStderrStream()
-
-    async def wait(self):
-        return 0
-
-
-def test_run_gather_derives_and_persists_reporting_window(tmp_path):
-    subprocess_manifest = {
-        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
-        "issues": [{"key": "OCPSTRAT-1"}],
-    }
-    proc = _FakeGatherProc(json.dumps(subprocess_manifest).encode())
-    args = SimpleNamespace(
+def _gather_args(**overrides):
+    values = dict(
         project="OCPSTRAT",
         component=None,
         label=None,
         assignee=[],
         exclude=[],
         days=None,
-        start_date=None,
-        end_date=None,
+        start_date="2026-10-21",
+        end_date="2026-10-28",
     )
+    values.update(overrides)
+    return SimpleNamespace(**values)
 
+
+@pytest.fixture
+def gather_credentials(monkeypatch):
+    monkeypatch.setenv("JIRA_USERNAME", "user@example.com")
+    monkeypatch.setenv("JIRA_API_TOKEN", "token")
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+
+
+def _manifest(issues=None, start="2026-10-21", end="2026-10-28"):
+    return {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "config": {"date_range": {"start": start, "end": end}},
+        "issues": [{"key": "OCPSTRAT-1"}] if issues is None else issues,
+    }
+
+
+def test_run_gather_derives_and_persists_reporting_window(
+    tmp_path, gather_credentials
+):
     with (
         patch("herald.gather._find_cached_gather", return_value=None),
         patch("herald.gather._save_cache_meta"),
         patch(
-            "herald.gather.asyncio.create_subprocess_exec",
+            "herald.gather._run_gatherer",
             new_callable=AsyncMock,
-            return_value=proc,
+            return_value=_manifest(),
         ),
     ):
         date_dir, result = asyncio.run(
-            run_gather(Path("/tmp"), args, output_dir=str(tmp_path))
+            run_gather(_gather_args(), output_dir=str(tmp_path))
         )
 
     assert result["reporting_window"] == {
@@ -1929,23 +1928,97 @@ def test_run_gather_derives_and_persists_reporting_window(tmp_path):
         "end_exclusive": "2026-10-29T00:00:00+00:00",
         "timezone": "UTC",
     }
-    persisted = json.loads((tmp_path / "2026-10-28" / "manifest.json").read_text())
+    persisted = json.loads((date_dir / "manifest.json").read_text())
     assert persisted["reporting_window"] == result["reporting_window"]
+
+
+def test_run_gather_builds_config_from_args_and_prefs(
+    tmp_path, gather_credentials
+):
+    prefs = UserPrefs(
+        jira_url="https://example.atlassian.net",
+        github_batch_size=5,
+        github_retry_attempts=4,
+        github_retry_delay_seconds=2,
+        github_max_concurrent_requests=3,
+    )
+    with (
+        patch("herald.gather._find_cached_gather", return_value=None),
+        patch("herald.gather._save_cache_meta"),
+        patch(
+            "herald.gather._run_gatherer",
+            new_callable=AsyncMock,
+            return_value=_manifest(),
+        ) as run,
+    ):
+        asyncio.run(
+            run_gather(
+                _gather_args(component="Hosted Control Planes", label="l"),
+                output_dir=str(tmp_path),
+                prefs=prefs,
+            )
+        )
+
+    config = run.call_args.args[0]
+    assert config.jira_url == "https://example.atlassian.net"
+    assert config.component == "Hosted Control Planes"
+    assert config.label == "l"
+    assert config.date_range.start.isoformat() == "2026-10-21"
+    assert config.date_range.end.isoformat() == "2026-10-28"
+    assert config.github_batch_size == 5
+    assert config.github_retry_attempts == 4
+    assert config.github_retry_delay_seconds == 2
+    assert config.github_max_concurrent_requests == 3
+
+
+def test_run_gather_uses_gatherer_defaults_for_unset_tuning(
+    tmp_path, gather_credentials
+):
+    with (
+        patch("herald.gather._find_cached_gather", return_value=None),
+        patch("herald.gather._save_cache_meta"),
+        patch(
+            "herald.gather._run_gatherer",
+            new_callable=AsyncMock,
+            return_value=_manifest(),
+        ) as run,
+    ):
+        asyncio.run(
+            run_gather(_gather_args(), output_dir=str(tmp_path), prefs=UserPrefs())
+        )
+
+    config = run.call_args.args[0]
+    assert config.github_batch_size == 10
+    assert config.github_retry_attempts == 3
+    assert config.github_retry_delay_seconds == 5
+    assert config.github_max_concurrent_requests == 5
+
+
+def test_run_gather_rejects_wrong_manifest_schema(tmp_path, gather_credentials):
+    manifest = _manifest()
+    manifest["schema_version"] = 999
+    with (
+        patch("herald.gather._find_cached_gather", return_value=None),
+        patch(
+            "herald.gather._run_gatherer",
+            new_callable=AsyncMock,
+            return_value=manifest,
+        ),
+    ):
+        with pytest.raises(ValueError, match="schema"):
+            asyncio.run(run_gather(_gather_args(), output_dir=str(tmp_path)))
 
 
 def test_run_gather_cached_manifest_gets_derived_window(tmp_path):
     date_dir = tmp_path / "2026-10-28"
     date_dir.mkdir()
-    manifest = {
-        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
-        "issues": [{"key": "OCPSTRAT-1"}],
-    }
+    manifest = _manifest()
     (date_dir / "manifest.json").write_text(json.dumps(manifest))
     args = SimpleNamespace(project="OCPSTRAT")
 
     with patch("herald.gather._find_cached_gather", return_value=(date_dir, manifest)):
         result_dir, result = asyncio.run(
-            run_gather(Path("/tmp"), args, output_dir=str(tmp_path))
+            run_gather(args, output_dir=str(tmp_path))
         )
 
     assert result_dir == date_dir
@@ -1954,24 +2027,9 @@ def test_run_gather_cached_manifest_gets_derived_window(tmp_path):
     assert persisted["reporting_window"] == result["reporting_window"]
 
 
-def test_run_gather_warns_when_window_unresolvable(tmp_path):
-    # Reversed range parses but derives no window; date_range.end must still
-    # exist because run_gather builds the date directory from it.
-    subprocess_manifest = {
-        "config": {"date_range": {"start": "2026-10-28", "end": "2026-10-21"}},
-        "issues": [{"key": "OCPSTRAT-1"}],
-    }
-    proc = _FakeGatherProc(json.dumps(subprocess_manifest).encode())
-    args = SimpleNamespace(
-        project="OCPSTRAT",
-        component=None,
-        label=None,
-        assignee=[],
-        exclude=[],
-        days=None,
-        start_date=None,
-        end_date=None,
-    )
+def test_run_gather_warns_when_window_unresolvable(tmp_path, gather_credentials):
+    # A reversed range in the manifest derives no window; the warning fires.
+    manifest = _manifest(start="2026-10-28", end="2026-10-21")
     warnings = []
 
     async def callback(line):
@@ -1981,14 +2039,14 @@ def test_run_gather_warns_when_window_unresolvable(tmp_path):
         patch("herald.gather._find_cached_gather", return_value=None),
         patch("herald.gather._save_cache_meta"),
         patch(
-            "herald.gather.asyncio.create_subprocess_exec",
+            "herald.gather._run_gatherer",
             new_callable=AsyncMock,
-            return_value=proc,
+            return_value=manifest,
         ),
     ):
         _, result = asyncio.run(
             run_gather(
-                Path("/tmp"), args, output_dir=str(tmp_path), line_callback=callback
+                _gather_args(), output_dir=str(tmp_path), line_callback=callback
             )
         )
 
@@ -1996,25 +2054,7 @@ def test_run_gather_warns_when_window_unresolvable(tmp_path):
     assert any("reporting window unresolved" in line for line in warnings)
 
 
-def _gather_args():
-    return SimpleNamespace(
-        project="OCPSTRAT",
-        component=None,
-        label=None,
-        assignee=[],
-        exclude=[],
-        days=None,
-        start_date=None,
-        end_date=None,
-    )
-
-
-def test_run_gather_does_not_cache_empty_result(tmp_path):
-    subprocess_manifest = {
-        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
-        "issues": [],
-    }
-    proc = _FakeGatherProc(json.dumps(subprocess_manifest).encode())
+def test_run_gather_does_not_cache_empty_result(tmp_path, gather_credentials):
     warnings = []
 
     async def callback(line):
@@ -2024,15 +2064,14 @@ def test_run_gather_does_not_cache_empty_result(tmp_path):
         patch("herald.gather._find_cached_gather", return_value=None),
         patch("herald.gather._save_cache_meta") as save_cache,
         patch(
-            "herald.gather.asyncio.create_subprocess_exec",
+            "herald.gather._run_gatherer",
             new_callable=AsyncMock,
-            return_value=proc,
+            return_value=_manifest(issues=[]),
         ),
     ):
         date_dir, result = asyncio.run(
             run_gather(
-                Path("/tmp"), _gather_args(), output_dir=str(tmp_path),
-                line_callback=callback,
+                _gather_args(), output_dir=str(tmp_path), line_callback=callback
             )
         )
 
@@ -2042,88 +2081,73 @@ def test_run_gather_does_not_cache_empty_result(tmp_path):
     assert not (date_dir / "manifest.json").exists()
 
 
-def test_run_gather_ignores_empty_cached_manifest(tmp_path):
+def test_run_gather_ignores_empty_cached_manifest(tmp_path, gather_credentials):
     date_dir = tmp_path / "2026-10-28"
-    cached_manifest = {
-        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
-        "issues": [],
-    }
-    fresh_manifest = {
-        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
-        "issues": [{"key": "OCPSTRAT-1"}],
-    }
-    proc = _FakeGatherProc(json.dumps(fresh_manifest).encode())
-
     with (
         patch(
             "herald.gather._find_cached_gather",
-            return_value=(date_dir, cached_manifest),
+            return_value=(date_dir, _manifest(issues=[])),
         ),
         patch("herald.gather._save_cache_meta"),
         patch(
-            "herald.gather.asyncio.create_subprocess_exec",
+            "herald.gather._run_gatherer",
             new_callable=AsyncMock,
-            return_value=proc,
-        ) as spawn,
+            return_value=_manifest(),
+        ) as run,
     ):
         _, result = asyncio.run(
-            run_gather(Path("/tmp"), _gather_args(), output_dir=str(tmp_path))
+            run_gather(_gather_args(), output_dir=str(tmp_path))
         )
 
-    spawn.assert_called_once()
+    run.assert_awaited_once()
     assert [issue["key"] for issue in result["issues"]] == ["OCPSTRAT-1"]
 
 
-def _run_gather_with_prefs(tmp_path, prefs):
-    subprocess_manifest = {
-        "config": {"date_range": {"start": "2026-10-21", "end": "2026-10-28"}},
-        "issues": [{"key": "OCPSTRAT-1"}],
-    }
-    proc = _FakeGatherProc(json.dumps(subprocess_manifest).encode())
+def test_run_gather_ignores_stale_schema_cache(tmp_path, gather_credentials):
+    stale = _manifest()
+    del stale["schema_version"]
     with (
-        patch("herald.gather._find_cached_gather", return_value=None),
+        patch(
+            "herald.gather._find_cached_gather",
+            return_value=(tmp_path / "2026-10-28", stale),
+        ),
         patch("herald.gather._save_cache_meta"),
         patch(
-            "herald.gather.asyncio.create_subprocess_exec",
+            "herald.gather._run_gatherer",
             new_callable=AsyncMock,
-            return_value=proc,
-        ) as spawn,
+            return_value=_manifest(),
+        ) as run,
     ):
-        asyncio.run(
-            run_gather(
-                Path("/tmp"), _gather_args(), output_dir=str(tmp_path),
-                prefs=prefs,
-            )
-        )
-    return spawn.call_args.kwargs["env"]
+        asyncio.run(run_gather(_gather_args(), output_dir=str(tmp_path)))
+
+    run.assert_awaited_once()
 
 
-def test_run_gather_passes_github_tuning_from_prefs(tmp_path):
-    prefs = UserPrefs(
-        github_batch_size=5,
-        github_retry_attempts=4,
-        github_retry_delay_seconds=2,
-        github_max_concurrent_requests=3,
+def test_run_gatherer_streams_log_lines():
+    from herald import gather as gather_module
+
+    config = GatherConfig(
+        project="X",
+        jira_url="https://x",
+        jira_token="t",
+        jira_username="u",
+        github_token="g",
+        output_dir=Path("/tmp"),
+        date_range=DateRange(start=date(2026, 10, 21), end=date(2026, 10, 28)),
     )
+    lines = []
 
-    env = _run_gather_with_prefs(tmp_path, prefs)
+    async def fake_gather(self):
+        logging.getLogger("herald.status_analysis.gatherer").info("hello")
+        return _manifest()
 
-    assert env["GITHUB_GRAPHQL_BATCH_SIZE"] == "5"
-    assert env["GITHUB_RETRY_ATTEMPTS"] == "4"
-    assert env["GITHUB_RETRY_DELAY_SECONDS"] == "2"
-    assert env["GITHUB_MAX_CONCURRENT_REQUESTS"] == "3"
+    async def callback(line):
+        lines.append(line)
 
-
-def test_run_gather_omits_unset_github_tuning(tmp_path, monkeypatch):
-    for name in (
-        "GITHUB_GRAPHQL_BATCH_SIZE", "GITHUB_RETRY_ATTEMPTS",
-        "GITHUB_RETRY_DELAY_SECONDS", "GITHUB_MAX_CONCURRENT_REQUESTS",
+    with patch.object(
+        gather_module.StatusDataGatherer, "gather", fake_gather
     ):
-        monkeypatch.delenv(name, raising=False)
+        result = asyncio.run(gather_module._run_gatherer(config, callback))
 
-    env = _run_gather_with_prefs(tmp_path, UserPrefs())
-
-    assert "GITHUB_GRAPHQL_BATCH_SIZE" not in env
-    assert "GITHUB_RETRY_ATTEMPTS" not in env
-    assert "GITHUB_RETRY_DELAY_SECONDS" not in env
-    assert "GITHUB_MAX_CONCURRENT_REQUESTS" not in env
+    assert result["schema_version"] == MANIFEST_SCHEMA_VERSION
+    assert any("hello" in line for line in lines)
