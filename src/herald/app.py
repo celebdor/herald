@@ -24,7 +24,7 @@ from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Input, ProgressBar, RichLog, Static
 
 from .agent import _resolve_coding_agent, _run_agent_interactive
-from .config import DEFAULT_MAX_TOKENS, UserPrefs
+from .config import DEFAULT_MAX_TOKENS, UserPrefs, default_output_dir
 from .gather import (
     _drafts_path,
     _prune_issue,
@@ -687,7 +687,6 @@ class ReviewScreen(Screen):
         client, model, usage, jira_url, auth_headers,
         date_dir: Optional[Path] = None,
         prefs: Optional[UserPrefs] = None,
-        scripts_dir: Optional[Path] = None,
         args=None,
         system_prompt: str = "",
         outcomes: Optional[dict[str, str]] = None,
@@ -705,7 +704,6 @@ class ReviewScreen(Screen):
         self.date_dir = date_dir
         self.prefs = prefs or UserPrefs()
         self.max_tokens = getattr(prefs, "max_tokens", DEFAULT_MAX_TOKENS)
-        self.scripts_dir = scripts_dir
         self.args = args
         self.system_prompt = system_prompt
         self.outcomes = outcomes or {}
@@ -1179,7 +1177,7 @@ class ReviewScreen(Screen):
 
     def action_refresh(self) -> None:
         key = self._current_key()
-        if not key or not self.scripts_dir or not self.args:
+        if not key or not self.args:
             self.app.notify("Refresh not available", severity="error")
             return
         if key in self._publication_tasks:
@@ -1194,9 +1192,9 @@ class ReviewScreen(Screen):
         self._update_cell(key, "action", "Refreshing…")
         try:
             date_dir, manifest = await run_gather(
-                self.scripts_dir, self.args,
-                self.args.output_dir if hasattr(self.args, "output_dir") else ".work/weekly-status",
-                refresh=True, issue_keys=[key],
+                self.args,
+                getattr(self.args, "output_dir", default_output_dir()),
+                refresh=True, issue_keys=[key], prefs=self.prefs,
             )
 
             self.date_dir = date_dir
@@ -1242,7 +1240,7 @@ class ReviewScreen(Screen):
             draft_panel.loading = False
 
     def action_refresh_all(self) -> None:
-        if not self.scripts_dir or not self.args:
+        if not self.args:
             self.app.notify("Refresh not available", severity="error")
             return
         if self._publication_tasks:
@@ -1257,10 +1255,10 @@ class ReviewScreen(Screen):
         for issue in self.issues:
             self._update_cell(issue["key"], "action", "Refreshing…")
         try:
-            output_dir = getattr(self.args, "output_dir", ".work/weekly-status")
+            output_dir = getattr(self.args, "output_dir", default_output_dir())
             date_dir, manifest = await run_gather(
-                self.scripts_dir, self.args, output_dir,
-                refresh=True,
+                self.args, output_dir,
+                refresh=True, prefs=self.prefs,
             )
             self.date_dir = date_dir
             self._update_issue_metadata(manifest["issues"])
@@ -1455,11 +1453,10 @@ class StatusUpdateApp(App):
         Binding("ctrl+c", "quit", "Quit", show=False),
     ]
 
-    def __init__(self, args, prefs: UserPrefs, scripts_dir: Path):
+    def __init__(self, args, prefs: UserPrefs):
         super().__init__()
         self.args = args
         self.prefs = prefs
-        self.scripts_dir = scripts_dir
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -1501,9 +1498,10 @@ class StatusUpdateApp(App):
 
             refresh = getattr(args, "refresh", False)
             date_dir, manifest = await run_gather(
-                self.scripts_dir, args, args.output_dir,
+                args, args.output_dir,
                 line_callback=_gather_log,
                 refresh=refresh,
+                prefs=prefs,
             )
             issue_count = len(manifest["issues"])
             self._log(f"[green]✓[/green] Gathered {issue_count} issues")
@@ -1554,7 +1552,6 @@ class StatusUpdateApp(App):
                     client, model, usage, prefs.jira_url, auth_headers,
                     date_dir=date_dir,
                     prefs=prefs,
-                    scripts_dir=self.scripts_dir,
                     args=self.args,
                     system_prompt=system_prompt,
                     outcomes=outcomes,

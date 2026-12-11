@@ -9,7 +9,7 @@ from typing import Optional
 import aiohttp
 
 from .app import StatusUpdateApp
-from .config import find_scripts_dir, load_prefs
+from .config import default_output_dir, load_prefs
 from .fields import show_fields
 
 # Jira issue keys are a project key plus a number, e.g. OCPBUGS-42.
@@ -51,9 +51,10 @@ Environment variables:
     parser.add_argument("--days", type=int, default=7, help="Lookback days (default: 7)")
     parser.add_argument("--start-date", dest="start_date", help="Start date YYYY-MM-DD")
     parser.add_argument("--end-date", dest="end_date", help="End date YYYY-MM-DD (default: today)")
+    default_output = default_output_dir()
     parser.add_argument(
-        "--output-dir", dest="output_dir", default=".work/weekly-status",
-        help="Output directory for gathered data (default: .work/weekly-status)",
+        "--output-dir", dest="output_dir", default=default_output,
+        help=f"Output directory for gathered data (default: {default_output})",
     )
     parser.add_argument(
         "--skip-quiet", dest="skip_quiet", action="store_true",
@@ -141,8 +142,7 @@ async def main() -> None:
         return
 
     args, prefs = resolve_args()
-    scripts_dir = find_scripts_dir(prefs)
-    app = StatusUpdateApp(args, prefs, scripts_dir)
+    app = StatusUpdateApp(args, prefs)
     await app.run_async()
 
 

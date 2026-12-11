@@ -62,14 +62,16 @@ therefore changes the review display, not the evidence used to generate a draft.
 
 `load_prefs` reads the requested TOML file or the XDG configuration location.
 Named profile values fill options the user did not pass on the command line.
-`find_scripts_dir` resolves the external status-analysis directory and its
-`scripts` child.
 
-`run_gather` runs `gather_status_data.py` using Herald's Python interpreter.
-The forwarded parameters are project, output directory, verbose mode, optional
-custom JQL, optional component and label, repeated assignees/excluded
-assignees, lookback days, optional start/end dates, and optional individual
-issue keys. The exclude flag is translated to `--exclude-assignee`.
+`run_gather` calls the bundled `StatusDataGatherer` in-process with a
+`GatherConfig` built from the parsed options and preferences: project, output
+directory, optional custom JQL, optional component and label, repeated
+assignees/excluded assignees, lookback days, optional start/end dates, and
+optional individual issue keys. Credentials come from `JIRA_USERNAME` and
+`JIRA_API_TOKEN`; the GitHub token comes from `GITHUB_TOKEN` or `gh auth
+token`. Gathering uses `prefs.jira_url`, the same URL as publishing. `[gather]`
+preferences set the GitHub batch size, retry attempts, retry delay, and
+concurrency directly on `GatherConfig`.
 
 `--jql` is forwarded verbatim to the gatherer, where it replaces the entire
 built-in root-issue query — including the `status != Closed` and
@@ -78,27 +80,22 @@ its own status filtering, and its `project`, `component`, `label`, `assignee`,
 and `exclude` values have no effect on root selection. Explicit `--issue` keys
 still take precedence over `--jql`. Either `project` or `jql` must be supplied.
 
-The subprocess inherits the environment, including source credentials. The
-exact upstream API queries, pagination, PR matching, and descendant traversal
-are owned by the configured external script, not specified by Herald's code.
-The wrapper does not explicitly forward `prefs.jira_url` to that script, so
-gathering and publishing destination alignment is an external configuration
-concern.
-
-Herald consumes JSON manifest output from stdout and streams stderr to the
-pipeline log. A nonzero exit becomes a gather failure. It expects
-`manifest.config.date_range.end` and `manifest.issues` with issue keys; it
-constructs the artifact directory as `<output-dir>/<end-date>`. Issue entries
-may also carry optional `summary`, `status`, and `assignee` display fields,
-which the review table's built-in columns show directly; missing values fall
-back to `-`. These are expected as strings — structured values are rendered
-best-effort rather than trusted — and, like the Jira-sourced columns, are
-display-only: they never reach the LLM prompt.
+The gatherer owns the API queries, pagination, PR matching, and descendant
+traversal. Its logs are forwarded to the pipeline log, and an exception
+propagates as a gather failure. The returned manifest is validated against
+`MANIFEST_SCHEMA_VERSION` and must provide `config.date_range.start`/`end` and
+an `issues` list with issue keys. Herald constructs the artifact directory as
+`<output-dir>/<end-date>`. Issue entries may also carry optional `summary`,
+`status`, and `assignee` display fields, which the review table's built-in
+columns show directly; missing values fall back to `-`. These are expected as
+strings — structured values are rendered best-effort rather than trusted — and,
+like the Jira-sourced columns, are display-only: they never reach the LLM
+prompt.
 
 | Artifact | Writer | Consumers |
 | --- | --- | --- |
-| `<date-dir>/manifest.json` | External gatherer; Herald stamps `gathered_at` and per-issue capture times, then merges single-issue refresh manifests | Gather-cache loader, pipeline issue list, temporal prompt context |
-| `<date-dir>/issues/<key>.json` | External gatherer | Draft pruning, previous-status display, refresh, optional coding agent |
+| `<date-dir>/manifest.json` | Bundled gatherer; Herald stamps `gathered_at` and per-issue capture times, then merges single-issue refresh manifests | Gather-cache loader, pipeline issue list, temporal prompt context |
+| `<date-dir>/issues/<key>.json` | Bundled gatherer | Draft pruning, previous-status display, refresh, optional coding agent |
 | `<state-dir>/drafts/<output-dir-id>/<date>/drafts.json` | Herald | Batch reuse, review edits/revisions |
 | `<state-dir>/drafts/<output-dir-id>/<date>/draft_inputs.json` | Herald | Confirms that a saved draft matches the exact current pruned evidence input |
 | `<platform-cache>/herald/<cache-key>/cache_meta.json` | Herald | Gather-cache lookup; stores `date_dir` |
@@ -122,13 +119,13 @@ and produces a warning. Herald adds a UTC `gathered_at` timestamp after each
 fresh full gather and records capture times in `issue_gathered_at`. A
 single-issue refresh updates only that issue's time and carries the freshly
 resolved window; untouched legacy issue data stays unknown.
-Legacy/malformed window or timestamp metadata is represented to the model as
-unknown. Issue files should provide dated `events_in_window`,
-`carry_forward_context`, and explicit `undated_activity`; Herald checks event
-timestamps against the manifest window. Legacy dated Jira comments and
-transitions are adapted, while PR state and activity counts are not treated as
-events. The external gatherer must provide individual dated merge, commit,
-review, comment, and transition events.
+An unresolved window is represented to the model as unknown. Manifest and
+per-issue files carry `schema_version`; a cache entry with a different version
+is discarded rather than parsed defensively. Issue files must provide dated
+`events_in_window`, `carry_forward_context`, and explicit `undated_activity`;
+Herald checks event timestamps against the manifest window. PR state and
+activity counts are not treated as events; the gatherer emits individual dated
+merge, commit, review, comment, and transition events.
 
 The gathered issue files contain more context than the reduced drafting input.
 The [initial drafting contract](initial-drafting.md) lists every forwarded
@@ -145,8 +142,8 @@ There are two separate caches:
    one of these values is hashed even when custom JQL makes the filters
    irrelevant to root selection, so only identical option sets share a cache
    entry. Cache metadata must have been written on the current UTC day and point
-   to an existing manifest. A hit skips the subprocess. `--refresh` bypasses
-   this lookup.
+   to an existing manifest with the current schema version. A hit skips the
+   gather. `--refresh` bypasses this lookup.
 2. **Draft reuse:** State `drafts.json` maps issue keys to text for each output
    directory and date. `draft_inputs.json` stores a SHA-256 fingerprint of the exact pruned JSON
    input. Herald reuses a draft only when that fingerprint matches; source,
@@ -185,8 +182,8 @@ initial drafting API.
 
 ## Refresh
 
-Single-issue refresh bypasses gather caching, asks the external script for that
-issue, merges its manifest entries, reloads its issue JSON, prunes it, and makes
+Single-issue refresh bypasses gather caching, gathers that issue in-process,
+merges its manifest entries, reloads its issue JSON, prunes it, and makes
 a new initial-style drafting call using the session's system prompt. It
 replaces the working draft and summary and clears that issue's review result.
 

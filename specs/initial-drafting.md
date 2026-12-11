@@ -76,7 +76,7 @@ and falls inside the resolved half-open interval. Dated events outside the
 window move to `carry_forward_context.older_activity`; undated events move to
 `undated_activity`. Legacy Jira comment and changelog entries are preserved
 when they contain their own timestamp. PR state and aggregate commit/review
-counts are never converted into dated events. The external gatherer must emit
+counts are never converted into dated events. The bundled gatherer emits
 individual merge, commit, review, comment, and Jira transition events with the
 timestamp of the claimed action.
 
@@ -104,11 +104,11 @@ stage.
    references must be Markdown links labeled `owner/repo#number`, with no raw
    PR URLs in parentheses.
 
-The directory resolution order is preferences `skills_dir`,
-`HERALD_SKILLS_DIR`, previously fetched platform data, a source-tree-relative
-checkout, then an automatic clone of `openshift-eng/ai-helpers`. Missing
-analysis/formatting files are currently silently omitted. Their exact contents
-are deployment-specific and are not bundled in this repository.
+The methodology directory resolution order is preferences `skills_dir`,
+`HERALD_SKILLS_DIR`, then the copy bundled in this repository. Missing
+analysis/formatting files are silently omitted when an override is used. The
+bundled contents are part of this repository (see `NOTICE`); an override is
+deployment-specific.
 
 Writing rules come from loaded preferences. The examples in
 [`prefs.default.toml`](../prefs.default.toml) apply only if configured; missing
@@ -135,17 +135,17 @@ member, falling back to the whole object when that member is absent.
 | `carry_forward_context.pull_requests[]` | Current PR number, repository, URL, title, state, draft flag, merge date, and dates object; these describe state and do not establish an in-window event |
 | `carry_forward_context.older_activity[]` | Dated events outside the reporting interval |
 
-Legacy source comment and changelog buckets are used only when
-`events_in_window` is absent. Entries with truthy `is_bot` are excluded.
-Herald validates timestamps and classifies dated records against the manifest
-window. PR event detail must come from the gatherer; aggregate counts are not
-evidence. Lists are not capped by Herald. `_field_to_text` falls back to JSON
+Comment and changelog buckets are not used to synthesize events; the gatherer
+emits `events_in_window` directly with bots already excluded. Herald validates
+timestamps and classifies dated records against the manifest window. PR event
+detail comes from the gatherer; aggregate counts are not evidence. Lists are
+not capped by Herald. `_field_to_text` falls back to JSON
 text when ADF conversion fails; non-object values become strings.
 
 ### Illustrative payload
 
 This is synthetic data showing the exact output keys. Nested date/descendant
-contents depend on the external gatherer.
+contents are produced by the bundled gatherer.
 
 ```json
 {

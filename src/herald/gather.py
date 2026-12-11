@@ -1,8 +1,11 @@
-"""Data gathering subprocess, issue JSON processing, draft persistence, and batch drafting."""
+"""Data gathering, issue JSON processing, draft persistence, and batch drafting."""
 
 import asyncio
 import hashlib
 import json
+import logging
+import os
+import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -13,7 +16,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import pyadf
 
 from .config import (
-    DEFAULT_MAX_TOKENS, _find_cached_gather, _get_state_dir, _save_cache_meta,
+    DEFAULT_MAX_TOKENS, UserPrefs, _find_cached_gather, _get_state_dir,
+    _save_cache_meta, default_output_dir,
+)
+from .status_analysis import (
+    MANIFEST_SCHEMA_VERSION, DateRange, GatherConfig, StatusDataGatherer,
 )
 from .llm import (
     TokenUsage, TruncatedResponseError, call_with_truncation_retry, draft_ryg,
@@ -172,24 +179,172 @@ def _persist_manifest(date_dir: Path, manifest: dict) -> None:
     path.write_text(json.dumps(manifest, indent=2))
 
 
+def _gather_github_token() -> str:
+    """Return a GitHub token from the environment or the gh CLI."""
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        return token
+    try:
+        result = subprocess.run(
+            ["gh", "auth", "token"], capture_output=True, text=True, check=True
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(
+            "GITHUB_TOKEN is not set and 'gh auth token' failed"
+        ) from exc
+    return result.stdout.strip()
+
+
+def _gather_config(
+    output_dir: str, args, prefs: Optional[UserPrefs], issue_keys
+) -> GatherConfig:
+    """Translate herald's args and prefs into a GatherConfig."""
+    if getattr(args, "end_date", None):
+        end_date = date.fromisoformat(args.end_date)
+    else:
+        end_date = date.today()
+    if getattr(args, "start_date", None):
+        start_date = date.fromisoformat(args.start_date)
+    else:
+        days = getattr(args, "days", None)
+        start_date = end_date - timedelta(days=days if days is not None else 7)
+    if end_date < start_date:
+        raise ValueError(
+            f"end date {end_date} precedes start date {start_date}"
+        )
+
+    username = os.environ.get("JIRA_USERNAME")
+    token = os.environ.get("JIRA_API_TOKEN")
+    if not username or not token:
+        raise RuntimeError(
+            "JIRA_USERNAME and JIRA_API_TOKEN must be set to gather status data"
+        )
+
+    prefs = prefs or UserPrefs()
+    tuning = {}
+    for name in (
+        "github_batch_size", "github_retry_attempts",
+        "github_retry_delay_seconds", "github_max_concurrent_requests",
+    ):
+        value = getattr(prefs, name)
+        if value is not None:
+            tuning[name] = value
+
+    return GatherConfig(
+        project=getattr(args, "project", None) or "",
+        component=getattr(args, "component", None),
+        label=getattr(args, "label", None),
+        jql=getattr(args, "jql", None),
+        jira_url=prefs.jira_url,
+        jira_token=token,
+        jira_username=username,
+        github_token=_gather_github_token(),
+        output_dir=Path(output_dir) / end_date.isoformat(),
+        date_range=DateRange(start=start_date, end=end_date),
+        assignees=list(getattr(args, "assignee", None) or []),
+        excluded_assignees=list(getattr(args, "exclude", None) or []),
+        issue_keys=list(issue_keys or []),
+        **tuning,
+    )
+
+
+def _validate_manifest(manifest: dict) -> None:
+    """Fail loudly when the gatherer returns a manifest we cannot consume."""
+    if not isinstance(manifest, dict):
+        raise ValueError("gatherer did not return a manifest")
+    version = manifest.get("schema_version")
+    if version != MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"unsupported gather manifest schema {version!r}; "
+            f"expected {MANIFEST_SCHEMA_VERSION}"
+        )
+    config = manifest.get("config")
+    date_range = config.get("date_range") if isinstance(config, dict) else None
+    if not isinstance(date_range, dict) or not {
+        "start", "end"
+    } <= date_range.keys():
+        raise ValueError("gather manifest is missing config.date_range")
+    issues = manifest.get("issues")
+    if not isinstance(issues, list):
+        raise ValueError("gather manifest is missing its issues list")
+    for issue in issues:
+        if not isinstance(issue, dict) or not issue.get("key"):
+            raise ValueError("gather manifest contains an issue without a key")
+
+
+class _GatherLogHandler(logging.Handler):
+    """Forward gatherer log records to an asyncio queue."""
+
+    def __init__(self, queue: asyncio.Queue):
+        super().__init__()
+        self.queue = queue
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.queue.put_nowait(self.format(record))
+
+
+async def _run_gatherer(config: GatherConfig, line_callback=None) -> dict:
+    """Run the in-process gatherer, streaming its log to line_callback."""
+    gatherer = StatusDataGatherer(config)
+    if line_callback is None:
+        return await gatherer.gather()
+
+    queue: asyncio.Queue = asyncio.Queue()
+    handler = _GatherLogHandler(queue)
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"
+    ))
+    package_logger = logging.getLogger("herald.status_analysis")
+    old_level, old_propagate = package_logger.level, package_logger.propagate
+    package_logger.addHandler(handler)
+    package_logger.setLevel(logging.INFO)
+    package_logger.propagate = False
+
+    async def drain() -> None:
+        while True:
+            line = await queue.get()
+            if line is None:
+                return
+            await line_callback(line)
+
+    drain_task = asyncio.create_task(drain())
+    try:
+        return await gatherer.gather()
+    finally:
+        queue.put_nowait(None)
+        await drain_task
+        package_logger.removeHandler(handler)
+        package_logger.setLevel(old_level)
+        package_logger.propagate = old_propagate
+
+
 async def run_gather(
-    scripts_dir: Path,
     args,
-    output_dir: str = ".work/weekly-status",
+    output_dir: Optional[str] = None,
     line_callback=None,
     refresh: bool = False,
     issue_keys: Optional[list[str]] = None,
+    prefs: Optional[UserPrefs] = None,
 ) -> tuple:
-    """Run gather_status_data.py and return (date_dir, manifest).
+    """Run the status-analysis gatherer and return (date_dir, manifest).
 
     Uses a cache keyed on the gather parameters. Pass refresh=True to force
-    re-gather. The script writes manifest JSON to stdout and logs to stderr.
-    line_callback, if provided, is called with each stderr line as it arrives.
+    re-gather. line_callback, if provided, receives each gatherer log line.
     date_dir is reconstructed from the manifest's date_range.end field.
     When issue_keys is provided, only those specific issues are gathered.
+    prefs carries the Jira URL and optional GitHub tuning overrides.
+    output_dir defaults to the platform data directory.
     """
+    output_dir = output_dir or default_output_dir()
     if not refresh:
         cached = _find_cached_gather(args)
+        if cached and (
+            cached[1].get("schema_version") != MANIFEST_SCHEMA_VERSION
+            or not cached[1].get("issues")
+        ):
+            # A stale-schema or empty gather is not a usable cache entry:
+            # the first lacks fields we now require, the second has no data.
+            cached = None
         if cached:
             date_dir, cached_manifest = cached
             if line_callback:
@@ -201,57 +356,24 @@ async def run_gather(
             else:
                 await _warn_unresolved_window(line_callback)
             return date_dir, cached_manifest
-    cmd = [
-        sys.executable,
-        str(scripts_dir / "gather_status_data.py"),
-        "--output-dir", output_dir,
-        "--verbose",
-    ]
-    if getattr(args, "project", None):
-        cmd.extend(["--project", args.project])
-    if getattr(args, "jql", None):
-        cmd.extend(["--jql", args.jql])
-    if getattr(args, "component", None):
-        cmd.extend(["--component", args.component])
-    if getattr(args, "label", None):
-        cmd.extend(["--label", args.label])
-    for assignee in (getattr(args, "assignee", None) or []):
-        cmd.extend(["--assignee", assignee])
-    for excluded in (getattr(args, "exclude", None) or []):
-        cmd.extend(["--exclude-assignee", excluded])
-    if getattr(args, "days", None):
-        cmd.extend(["--days", str(args.days)])
-    if getattr(args, "start_date", None):
-        cmd.extend(["--start-date", args.start_date])
-    if getattr(args, "end_date", None):
-        cmd.extend(["--end-date", args.end_date])
-    for key in (issue_keys or []):
-        cmd.extend(["--issue", key])
+    config = _gather_config(output_dir, args, prefs, issue_keys)
+    new_manifest = await _run_gatherer(config, line_callback)
+    _validate_manifest(new_manifest)
+    date_dir = Path(output_dir) / config.date_range.end.isoformat()
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-    stderr_lines: list = []
-
-    async def _drain_stderr():
-        async for raw in proc.stderr:
-            line = raw.decode().rstrip()
-            stderr_lines.append(line)
-            if line_callback:
-                await line_callback(line)
-
-    stdout_bytes, _ = await asyncio.gather(proc.stdout.read(), _drain_stderr())
-    await proc.wait()
-
-    if proc.returncode != 0:
-        raise RuntimeError("gather_status_data.py failed:\n" + "\n".join(stderr_lines))
-
-    new_manifest = json.loads(stdout_bytes.decode())
-    end_date = new_manifest["config"]["date_range"]["end"]
-    date_dir = Path(output_dir) / end_date
+    if not issue_keys and not new_manifest.get("issues"):
+        # A successful exit with zero issues carries no status data. Do
+        # not persist or cache it as a completed gather; the next run
+        # should try again rather than replay an empty result.
+        message = (
+            "Warning: gather returned no issues; not caching this empty "
+            "result (check the JQL, project, and date range)"
+        )
+        if line_callback:
+            await line_callback(message)
+        else:
+            print(message, file=sys.stderr)
+        return date_dir, new_manifest
 
     # Stamp the completed gather so later cached sessions can distinguish a
     # known capture time from legacy manifests that predate this field.
@@ -327,6 +449,27 @@ def is_significant(data: dict) -> bool:
         if pr.get("activity_summary", {}).get("reviews_in_range"):
             return True
     return False
+
+
+def _data_coverage(data: dict) -> dict:
+    """Summarize what the gatherer could not collect for this issue.
+
+    The gatherer records incomplete evidence rather than dropping it
+    silently. Pass that through so the LLM can hedge instead of
+    presenting a coverage gap as a quiet or complete week. The fields are
+    required by the gather manifest schema.
+    """
+    incomplete_activity = [
+        pr["url"]
+        for pr in data["prs"]
+        if pr.get("activity_complete") and not all(pr["activity_complete"].values())
+    ]
+
+    return {
+        "events_in_window_complete": data["events_in_window_complete"],
+        "missing_prs": list(data["missing_prs"]),
+        "prs_with_incomplete_activity": sorted(set(incomplete_activity)),
+    }
 
 
 def _prune_issue(data: dict, manifest: Optional[dict] = None) -> dict:
@@ -410,29 +553,7 @@ def _prune_issue(data: dict, manifest: Optional[dict] = None) -> dict:
         }
         for pr in data.get("prs", [])
     ]
-
-    # Legacy source-specific in-range buckets can be retained as dated events
-    # only when they carry the event's own timestamp. Missing dates remain an
-    # explicit coverage gap. PR state and aggregate commit/review counts are
-    # deliberately not converted into events.
-    if "events_in_window" not in data:
-        for comment in data.get("comments_in_range", []):
-            if not comment.get("is_bot"):
-                event = {
-                    "type": "jira_comment",
-                    "occurred_at": comment.get("created_at") or comment.get("created") or comment.get("date"),
-                    "author": comment.get("author_name"),
-                    "text": comment.get("body"),
-                }
-                classify_event(event)
-        for change in data.get("changelog_in_range", []):
-            event = {
-                "type": "jira_transition",
-                "occurred_at": change.get("created_at") or change.get("date"),
-                "author": change.get("author"),
-                "changes": change.get("items", []),
-            }
-            classify_event(event)
+    pruned["data_coverage"] = _data_coverage(data)
 
     return pruned
 
@@ -564,6 +685,14 @@ async def batch_draft(
             except (FileNotFoundError, json.JSONDecodeError):
                 if callback:
                     await callback(idx + 1, len(issues), f"Skipped {key} (no data file)")
+                return key, None, None, "missing_data"
+
+            if data.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+                if callback:
+                    await callback(
+                        idx + 1, len(issues),
+                        f"Skipped {key} (stale gather data; refresh first)",
+                    )
                 return key, None, None, "missing_data"
 
             if only_significant and not is_significant(data):
