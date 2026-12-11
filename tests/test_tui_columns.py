@@ -454,3 +454,141 @@ def test_column_resize_mouse():
             assert table.columns[first_key].auto_width
 
     asyncio.run(run())
+
+
+def test_natural_sort_key():
+    """Embedded numbers compare numerically and never mix types."""
+    from herald.app import IssueTable
+
+    ordered = sorted(
+        ["P10", "P2", "p1", "2.10.0", "2.9.0", "Unavailable"],
+        key=IssueTable._natural_key,
+    )
+    assert ordered == ["2.9.0", "2.10.0", "p1", "P2", "P10", "Unavailable"]
+
+
+def test_header_sort_keeps_cursor_and_sinks_placeholders(monkeypatch):
+    """Sorting follows the highlighted row (panels stay in sync) and
+    placeholder cells sink to the bottom in both directions."""
+    from herald.app import IssueTable
+
+    async def run():
+        review = make_review(["key", "summary", "status"])
+        async with ReviewApp(review).run_test() as pilot:
+            await review.workers.wait_for_complete()
+            table = review.query_one(IssueTable)
+
+            # Spy on panel refreshes: the RowHighlighted posted by the
+            # post-sort cursor re-anchor must drive the panes.
+            seen = []
+            real_update_panels = review._update_panels
+            monkeypatch.setattr(review, "_update_panels", lambda: (
+                seen.append(review._current_key()), real_update_panels(),
+            ))
+
+            key_col = table.key_column
+            summary_col = table.columns["summary"].key
+            status_col = table.columns["status"].key
+            assert review._current_key() == "ABC-1"
+
+            # Descending key sort flips the rows; the cursor must follow
+            # ABC-1 to its new index instead of highlighting ABC-2.
+            table.sort_by_column(key_col)   # ascending: no change
+            table.sort_by_column(key_col)   # descending
+            assert [row.key.value for row in table.ordered_rows] == ["ABC-2", "ABC-1"]
+            assert review._current_key() == "ABC-1"
+            await pilot.pause()
+            assert seen and seen[-1] == "ABC-1"
+
+            # ABC-2 has no status ("-"): a placeholder that must sink to
+            # the bottom even under reverse=True.
+            table.sort_by_column(status_col)  # ascending
+            assert [row.key.value for row in table.ordered_rows] == ["ABC-1", "ABC-2"]
+            table.sort_by_column(status_col)  # descending: still sunk
+            assert [row.key.value for row in table.ordered_rows] == ["ABC-1", "ABC-2"]
+
+            # Third click on the same header restores the arrival order
+            # (the order the issues were gathered in), not the previous
+            # sort's order.
+            table.sort_by_column(status_col)
+            assert table._sort_column is None
+            assert [row.key.value for row in table.ordered_rows] == ["ABC-1", "ABC-2"]
+            table.sort_by_column(summary_col)  # sanity: sortable again after restore
+            assert [row.key.value for row in table.ordered_rows] == ["ABC-1", "ABC-2"]
+            assert review._current_key() == "ABC-1"
+
+    asyncio.run(run())
+
+
+def test_search_after_sort_jumps_to_matching_issue():
+    """Search matches are issue keys, so n/N land on the right row even
+    when the table order no longer matches the gather order."""
+    from herald.app import IssueTable
+
+    async def run():
+        review = make_review(["key", "summary", "status"])
+        async with ReviewApp(review).run_test():
+            await review.workers.wait_for_complete()
+            table = review.query_one(IssueTable)
+            table.sort_by_column(table.columns["summary"].key)
+            table.sort_by_column(table.columns["summary"].key)  # descending
+            assert [row.key.value for row in table.ordered_rows] == ["ABC-2", "ABC-1"]
+
+            review._do_search("abc")  # matches ABC-1 and ABC-2
+            assert review._current_key() == "ABC-1"
+            review.action_search_next()  # n → next match
+            assert review._current_key() == "ABC-2"
+            review.action_search_prev()  # N → wraps back
+            assert review._current_key() == "ABC-1"
+
+    asyncio.run(run())
+
+
+def test_sort_reapplied_when_async_values_arrive(monkeypatch):
+    """An active sort re-runs after background Jira loads, so the table
+    never sits unsorted under a live sort indicator."""
+    from herald.app import IssueTable
+
+    async def lookup(session, url, headers, key, fields):
+        return {"customfield_10855": ["9.9"] if key == "ABC-1" else ["10.0"]}
+
+    monkeypatch.setattr("herald.app.get_issue_fields", lookup)
+
+    async def run():
+        review = make_review(["key", "target_version"])
+        async with ReviewApp(review).run_test():
+            await review.workers.wait_for_complete()
+            table = review.query_one(IssueTable)
+            tv_col = table.columns["target_version"].key
+            table.sort_by_column(tv_col)  # ascending: 9.9 before 10.0
+            assert [row.key.value for row in table.ordered_rows] == ["ABC-1", "ABC-2"]
+            assert "▲" in table.columns["target_version"].label.plain
+
+            async def lookup2(session, url, headers, key, fields):
+                return {"customfield_10855": ["99.0"] if key == "ABC-1" else ["10.0"]}
+
+            monkeypatch.setattr("herald.app.get_issue_fields", lookup2)
+            await review._load_jira_columns(["ABC-1", "ABC-2"])
+            assert [row.key.value for row in table.ordered_rows] == ["ABC-2", "ABC-1"]
+            assert "▲" in table.columns["target_version"].label.plain
+
+    asyncio.run(run())
+
+
+def test_sort_unavailable_without_key_column():
+    """Sorting routes row identity through the key column; without one it
+    must disable itself instead of showing a stale indicator."""
+    from herald.app import IssueTable
+
+    async def run():
+        review = make_review(["summary"])
+        async with ReviewApp(review).run_test():
+            await review.workers.wait_for_complete()
+            table = review.query_one(IssueTable)
+            assert table.key_column is None
+            table.sort_by_column(table.columns["summary"].key)
+            assert table._sort_column is None
+            assert "▲" not in table.columns["summary"].label.plain
+            assert [row.key.value for row in table.ordered_rows] == ["ABC-1", "ABC-2"]
+
+    asyncio.run(run())

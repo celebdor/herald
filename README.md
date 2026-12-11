@@ -168,6 +168,7 @@ display `-` (including field IDs Jira omits because they are unknown or inaccess
 All requested fields load together in one request per issue in the background
 when review opens and on `r`/`R`. Failed requests show `Unavailable` and a warning.
 Long values are truncated with `…` to the column’s width (capped at 40–60 cells); drag the `│` divider in the header to resize and double-click it to auto-fit.
+Click a column header to sort by that column: first click sorts ascending, second descending, and a third restores the arrival order. Sorting uses the full (untruncated) cell text, compares embedded numbers naturally (`P2` before `P10`, `2.9.0` before `2.10.0`), and keeps placeholder cells (`…`, `Unavailable`, `-`) at the bottom in both directions.
 
 Each row represents a Jira issue. **Target version** shows its Jira release
 target, using `[jira] target_version_field` (Red Hat's `customfield_10855` by
@@ -356,6 +357,7 @@ The app has two phases: a pipeline screen (gather + draft) and the review screen
 | `R` | Refresh all issues (re-gather + re-draft) |
 | `q` | Quit review |
 | drag header | Drag a column divider in the table header to resize; double-click the divider to auto-fit |
+| click header | Sort by that column: ascending, then descending, then back to arrival order; placeholder cells always sink to the bottom |
 
 When `coding_agent` is configured in prefs, `i` suspends the TUI and opens the agent interactively. Otherwise it uses a single API call. Supported agents: `claude`, `pi`, `opencode`.
 
