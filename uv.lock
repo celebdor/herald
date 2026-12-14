@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -671,8 +671,7 @@ wheels = [
 ]
 
 [[package]]
-name = "herald"
-version = "0.1.0"
+name = "herald-tui"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

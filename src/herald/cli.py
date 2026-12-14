@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import re
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Optional
 
@@ -14,6 +15,13 @@ from .fields import show_fields
 
 # Jira issue keys are a project key plus a number, e.g. OCPBUGS-42.
 _ISSUE_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9]+-\d+")
+
+
+def _herald_version() -> str:
+    try:
+        return version("herald-tui")
+    except PackageNotFoundError:
+        return "unknown"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,6 +41,9 @@ Environment variables:
   ANTHROPIC_API_KEY        Direct Anthropic API key
   ANTHROPIC_VERTEX_PROJECT_ID  Use Vertex AI instead of direct API
 """,
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {_herald_version()}",
     )
     parser.add_argument(
         "--project",

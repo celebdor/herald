@@ -85,6 +85,30 @@ and run against the checkout explicitly with `PYTHONPATH=src uv run pytest`.
 - Run the test suite: `uv run pytest tests/ -v`.
 - Keep changes focused; prefer one logical change per commit.
 
+## Releasing
+
+Releases are cut by pushing a signed `vX.Y.Z` tag on `main`. The version comes
+from the tag (via setuptools-scm), so there is no version to bump in
+`pyproject.toml`.
+
+```bash
+git switch main && git pull
+git tag -s v0.2.0 -m "herald v0.2.0"
+git push origin v0.2.0
+```
+
+The [Release workflow](.github/workflows/release.yml) then runs the tests,
+builds the sdist and wheel, publishes them to PyPI as `herald-tui` through
+Trusted Publishing, and creates a GitHub Release with generated notes and the
+artifacts attached. Pick the version from the Conventional Commits since the
+last tag: `feat` bumps the minor, `fix` the patch, and breaking changes the
+major (minor while we are on 0.x).
+
+One-time setup per repository: a PyPI trusted publisher
+for project `herald-tui`, owner `celebdor`, repository `herald`, workflow
+`release.yml`, environment `pypi`, plus a `pypi` environment in the GitHub
+repository settings.
+
 ## Re-running with an older gather cache
 
 Herald caches gathered data per UTC day, so a normal run re-gathers once the

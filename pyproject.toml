@@ -1,22 +1,47 @@
 [project]
-name = "herald"
-version = "0.1.0"
+name = "herald-tui"
+dynamic = ["version"]
 description = "From tickets to status — automated weekly R/Y/G feature reporting for managers and leads"
+readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
+keywords = ["jira", "github", "status-report", "tui", "llm"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console :: Curses",
+    "Intended Audience :: Information Technology",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business",
+]
 dependencies = [
     "aiohttp>=3.9",
     "anthropic[vertex]>=0.52",
     "pyadf==0.5.2",
     "textual>=3.0",
 ]
+[project.urls]
+Homepage = "https://github.com/celebdor/herald"
+Source = "https://github.com/celebdor/herald"
+Issues = "https://github.com/celebdor/herald/issues"
+Changelog = "https://github.com/celebdor/herald/releases"
+
 [project.scripts]
 herald = "herald.cli:cli"
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 [dependency-groups]
 dev = ["pytest>=7.0"]
+
+[tool.setuptools_scm]
+# The version comes from the latest vX.Y.Z git tag; untagged commits get a
+# .devN suffix. Builds without git metadata fall back to 0.0.0.
+fallback_version = "0.0.0"
