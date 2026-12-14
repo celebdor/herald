@@ -32,11 +32,32 @@ grounded in real activity and shaped by your team's own reporting rules.
 
 ## Installation
 
+Herald is published on PyPI as
+[`herald-tui`](https://pypi.org/project/herald-tui/); the installed command is
+`herald`.
+
 ```bash
-uv tool install --from . herald
+uv tool install herald-tui
 ```
 
-Or for development:
+uv downloads a suitable Python by itself if your system one is older than
+3.11. With [pipx](https://pipx.pypa.io/) instead:
+
+```bash
+pipx install herald-tui
+```
+
+To try it without installing, run `uvx --from herald-tui herald`. Upgrade with
+`uv tool upgrade herald-tui` (or `pipx upgrade herald-tui`), and check the
+installed release with `herald --version`.
+
+To install unreleased changes straight from GitHub:
+
+```bash
+uv tool install git+https://github.com/celebdor/herald
+```
+
+For development, from a checkout:
 
 ```bash
 uv sync
