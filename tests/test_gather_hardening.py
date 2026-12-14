@@ -212,7 +212,7 @@ def _review(tmp_path, **overrides):
         summaries={}, results={}, date_dir=None, _publication_tasks={},
         _update_cell=MagicMock(), _update_issue_metadata=MagicMock(),
         _load_jira_columns=MagicMock(), run_worker=MagicMock(),
-        _save_drafts=MagicMock(), _update_draft_panel=MagicMock(),
+        _save_drafts=MagicMock(), _update_draft_panel=MagicMock(), call_after_refresh=MagicMock(),
         query_one=lambda *args: MagicMock(),
         app=SimpleNamespace(notify=MagicMock()),
     )

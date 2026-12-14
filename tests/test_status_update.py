@@ -1037,7 +1037,7 @@ def _review_shim(**overrides):
         date_dir=None,
         prefs=None,
         _save_drafts=MagicMock(),
-        _update_draft_panel=MagicMock(),
+        _update_draft_panel=MagicMock(), call_after_refresh=MagicMock(),
         _update_cell=MagicMock(),
         _load_jira_columns=MagicMock(),
         _update_issue_metadata=MagicMock(),

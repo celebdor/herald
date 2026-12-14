@@ -1278,6 +1278,10 @@ class ReviewScreen(Screen):
             self.app.notify(str(e), title="Refresh failed", severity="error")
         finally:
             draft_panel.loading = False
+            # While loading, the indicator covers the panel and the RichLog is
+            # laid out at 0x0, so anything written meanwhile renders blank.
+            # Re-render once the panel has its real size again.
+            self.call_after_refresh(self._update_draft_panel)
 
     def action_refresh_all(self) -> None:
         if not self.args:
@@ -1357,6 +1361,10 @@ class ReviewScreen(Screen):
             self.app.notify(str(e), title="Refresh all failed", severity="error")
         finally:
             draft_panel.loading = False
+            # While loading, the indicator covers the panel and the RichLog is
+            # laid out at 0x0, so anything written meanwhile renders blank.
+            # Re-render once the panel has its real size again.
+            self.call_after_refresh(self._update_draft_panel)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search-input":
