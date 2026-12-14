@@ -1,6 +1,7 @@
 """Preferences and headless review tests; no network or credentials required."""
 
 import asyncio
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,6 +14,7 @@ from herald.app import ReviewScreen
 from herald.config import DEFAULT_COLUMNS, UserPrefs, load_prefs
 from herald.jira import _issue_url, format_jira_field, get_issue_fields, jira_field_value
 from herald.llm import TokenUsage
+from herald.status_analysis import MANIFEST_SCHEMA_VERSION
 
 
 @pytest.mark.parametrize("content", ["", '[llm]\nmodel = "test"'])
@@ -282,7 +284,14 @@ def test_refresh_updates_configured_columns(monkeypatch, tmp_path, refresh_all, 
     monkeypatch.setattr("herald.app.save_draft_input", MagicMock())
     monkeypatch.setattr("herald.app._drafts_path", lambda _: tmp_path / "drafts.json")
     (tmp_path / "issues").mkdir()
-    (tmp_path / "issues" / "ABC-1.json").write_text('{"issue": {"key": "ABC-1"}}')
+    (tmp_path / "issues" / "ABC-1.json").write_text(json.dumps({
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "issue": {"key": "ABC-1"},
+        "prs": [],
+        "missing_prs": [],
+        "events_in_window": [],
+        "events_in_window_complete": True,
+    }))
 
     async def run():
         review = make_review(columns)
@@ -307,6 +316,55 @@ def test_refresh_updates_configured_columns(monkeypatch, tmp_path, refresh_all, 
             else:
                 assert table.get_cell("ABC-1", "summary") == "Updated"
                 lookup.assert_not_awaited()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("refresh_all", [False, True])
+def test_refresh_shows_new_draft_after_loading(monkeypatch, tmp_path, refresh_all):
+    """The draft written while the loading indicator covers the panel must be visible."""
+    monkeypatch.setattr("herald.app.get_issue_fields", AsyncMock(return_value={}))
+    manifest = {"issues": [{"key": "ABC-1"}, {"key": "ABC-2"}]}
+
+    async def slow_gather(*args, **kwargs):
+        # Long enough for the loading indicator to be laid out over the panel.
+        await asyncio.sleep(0.2)
+        return tmp_path, manifest
+
+    draft = "* Color Status: Yellow\nWaiting for approval."
+    monkeypatch.setattr("herald.app.run_gather", slow_gather)
+    monkeypatch.setattr("herald.app.draft_ryg", AsyncMock(return_value=draft))
+    monkeypatch.setattr("herald.app.batch_draft", AsyncMock(return_value=(
+        {"ABC-1": draft}, {}, [], {"ABC-1": "drafted"},
+    )))
+    monkeypatch.setattr("herald.app.save_draft_input", MagicMock())
+    monkeypatch.setattr("herald.app._drafts_path", lambda _: tmp_path / "drafts.json")
+    (tmp_path / "issues").mkdir()
+    (tmp_path / "issues" / "ABC-1.json").write_text(json.dumps({
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "issue": {"key": "ABC-1"},
+        "prs": [],
+        "missing_prs": [],
+        "events_in_window": [],
+        "events_in_window_complete": True,
+    }))
+
+    async def run():
+        review = make_review(list(DEFAULT_COLUMNS))
+        review.args = MagicMock()
+        monkeypatch.setattr(review, "_save_drafts", MagicMock())
+        async with ReviewApp(review).run_test() as pilot:
+            await review.workers.wait_for_complete()
+            await pilot.pause()
+            if refresh_all:
+                review.action_refresh_all()
+            else:
+                review.action_refresh()
+            await review.workers.wait_for_complete()
+            await pilot.pause()
+            panel = review.query_one("#draft-panel")
+            text = "\n".join(line.text for line in panel.lines)
+            assert "New draft — ABC-1" in text
+            assert "Color Status: Yellow" in text
     asyncio.run(run())
 
 

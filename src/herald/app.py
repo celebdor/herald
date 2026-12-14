@@ -22,13 +22,15 @@ from textual.binding import Binding
 from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Input, ProgressBar, RichLog, Static
+from rich.markup import escape
 
 from .agent import _resolve_coding_agent, _run_agent_interactive
-from .config import DEFAULT_MAX_TOKENS, UserPrefs
+from .config import DEFAULT_MAX_TOKENS, UserPrefs, default_output_dir
 from .gather import (
     _drafts_path,
     _prune_issue,
     batch_draft,
+    is_gather_warning,
     load_current_statuses,
     run_gather,
     save_drafts,
@@ -96,6 +98,30 @@ class ReviewResult:
     text: str
     publication_state: str = "pending"  # "pending", "published", "failed", "unconfirmed"
     publication_error: Optional[str] = None
+
+
+_MAX_GATHER_WARNINGS_SHOWN = 3
+
+
+def _gather_warning_sink():
+    """Return (warnings, line_callback) collecting gather warnings."""
+    warnings: list[str] = []
+
+    async def collect(line: str) -> None:
+        if is_gather_warning(line):
+            warnings.append(line)
+
+    return warnings, collect
+
+
+def _summarize_gather_warnings(warnings: list[str]) -> str:
+    """Render the first few gather warnings plus a count of the rest."""
+    shown = warnings[:_MAX_GATHER_WARNINGS_SHOWN]
+    text = "\n".join(shown)
+    hidden = len(warnings) - len(shown)
+    if hidden:
+        text += f"\n(+{hidden} more)"
+    return text
 
 
 def edit_in_editor(draft_text: str) -> Optional[str]:
@@ -687,7 +713,6 @@ class ReviewScreen(Screen):
         client, model, usage, jira_url, auth_headers,
         date_dir: Optional[Path] = None,
         prefs: Optional[UserPrefs] = None,
-        scripts_dir: Optional[Path] = None,
         args=None,
         system_prompt: str = "",
         outcomes: Optional[dict[str, str]] = None,
@@ -705,7 +730,6 @@ class ReviewScreen(Screen):
         self.date_dir = date_dir
         self.prefs = prefs or UserPrefs()
         self.max_tokens = getattr(prefs, "max_tokens", DEFAULT_MAX_TOKENS)
-        self.scripts_dir = scripts_dir
         self.args = args
         self.system_prompt = system_prompt
         self.outcomes = outcomes or {}
@@ -1177,9 +1201,18 @@ class ReviewScreen(Screen):
         inp.display = True
         inp.focus()
 
+    def _notify_gather_warnings(self, warnings: list[str], title: str) -> None:
+        """Show gatherer warnings from a refresh in a single toast."""
+        if not warnings:
+            return
+        self.app.notify(
+            _summarize_gather_warnings(warnings),
+            title=title, severity="warning", markup=False,
+        )
+
     def action_refresh(self) -> None:
         key = self._current_key()
-        if not key or not self.scripts_dir or not self.args:
+        if not key or not self.args:
             self.app.notify("Refresh not available", severity="error")
             return
         if key in self._publication_tasks:
@@ -1192,12 +1225,17 @@ class ReviewScreen(Screen):
         draft_panel = self.query_one("#draft-panel", RichLog)
         draft_panel.loading = True
         self._update_cell(key, "action", "Refreshing…")
+        warnings, collect_warnings = _gather_warning_sink()
         try:
-            date_dir, manifest = await run_gather(
-                self.scripts_dir, self.args,
-                self.args.output_dir if hasattr(self.args, "output_dir") else ".work/weekly-status",
-                refresh=True, issue_keys=[key],
-            )
+            try:
+                date_dir, manifest = await run_gather(
+                    self.args,
+                    getattr(self.args, "output_dir", default_output_dir()),
+                    line_callback=collect_warnings,
+                    refresh=True, issue_keys=[key], prefs=self.prefs,
+                )
+            finally:
+                self._notify_gather_warnings(warnings, f"Gather warnings for {key}")
 
             self.date_dir = date_dir
             self._update_issue_metadata(manifest["issues"])
@@ -1240,9 +1278,13 @@ class ReviewScreen(Screen):
             self.app.notify(str(e), title="Refresh failed", severity="error")
         finally:
             draft_panel.loading = False
+            # While loading, the indicator covers the panel and the RichLog is
+            # laid out at 0x0, so anything written meanwhile renders blank.
+            # Re-render once the panel has its real size again.
+            self.call_after_refresh(self._update_draft_panel)
 
     def action_refresh_all(self) -> None:
-        if not self.scripts_dir or not self.args:
+        if not self.args:
             self.app.notify("Refresh not available", severity="error")
             return
         if self._publication_tasks:
@@ -1257,11 +1299,16 @@ class ReviewScreen(Screen):
         for issue in self.issues:
             self._update_cell(issue["key"], "action", "Refreshing…")
         try:
-            output_dir = getattr(self.args, "output_dir", ".work/weekly-status")
-            date_dir, manifest = await run_gather(
-                self.scripts_dir, self.args, output_dir,
-                refresh=True,
-            )
+            output_dir = getattr(self.args, "output_dir", default_output_dir())
+            warnings, collect_warnings = _gather_warning_sink()
+            try:
+                date_dir, manifest = await run_gather(
+                    self.args, output_dir,
+                    line_callback=collect_warnings,
+                    refresh=True, prefs=self.prefs,
+                )
+            finally:
+                self._notify_gather_warnings(warnings, "Gather warnings")
             self.date_dir = date_dir
             self._update_issue_metadata(manifest["issues"])
             for issue in self.issues:
@@ -1314,6 +1361,10 @@ class ReviewScreen(Screen):
             self.app.notify(str(e), title="Refresh all failed", severity="error")
         finally:
             draft_panel.loading = False
+            # While loading, the indicator covers the panel and the RichLog is
+            # laid out at 0x0, so anything written meanwhile renders blank.
+            # Re-render once the panel has its real size again.
+            self.call_after_refresh(self._update_draft_panel)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search-input":
@@ -1455,11 +1506,10 @@ class StatusUpdateApp(App):
         Binding("ctrl+c", "quit", "Quit", show=False),
     ]
 
-    def __init__(self, args, prefs: UserPrefs, scripts_dir: Path):
+    def __init__(self, args, prefs: UserPrefs):
         super().__init__()
         self.args = args
         self.prefs = prefs
-        self.scripts_dir = scripts_dir
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -1480,6 +1530,11 @@ class StatusUpdateApp(App):
     def _log(self, message: str) -> None:
         self.query_one(RichLog).write(message)
 
+    async def _log_gather_line(self, line: str) -> None:
+        # Gatherer lines can quote Jira/GitHub text; never let it be
+        # parsed as Rich markup (a stray "[/x]" would raise MarkupError).
+        self._log(escape(line))
+
     def _make_callback(self):
         async def callback(current: int, total: int, message: str) -> None:
             pb = self.query_one("#progress", ProgressBar)
@@ -1496,14 +1551,12 @@ class StatusUpdateApp(App):
             self._set_phase("Gathering data...")
             self._log("Starting data gather...")
 
-            async def _gather_log(line: str) -> None:
-                self._log(line)
-
             refresh = getattr(args, "refresh", False)
             date_dir, manifest = await run_gather(
-                self.scripts_dir, args, args.output_dir,
-                line_callback=_gather_log,
+                args, args.output_dir,
+                line_callback=self._log_gather_line,
                 refresh=refresh,
+                prefs=prefs,
             )
             issue_count = len(manifest["issues"])
             self._log(f"[green]✓[/green] Gathered {issue_count} issues")
@@ -1554,7 +1607,6 @@ class StatusUpdateApp(App):
                     client, model, usage, prefs.jira_url, auth_headers,
                     date_dir=date_dir,
                     prefs=prefs,
-                    scripts_dir=self.scripts_dir,
                     args=self.args,
                     system_prompt=system_prompt,
                     outcomes=outcomes,

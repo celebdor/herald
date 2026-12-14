@@ -28,6 +28,10 @@ _TEMPORAL_EVIDENCE_RULES = (
     "described in it happened during this window.\n"
     "- Treat `undated_activity` and unknown reporting-window or gather-freshness metadata "
     "as uncertainty. Do not turn it into a new accomplishment or infer a date.\n"
+    "- `data_coverage` says what the gatherer could not collect. Treat a false or "
+    "null completeness entry as a coverage gap: do not claim a quiet week, a "
+    "complete PR list, or that all activity was reviewed; say what evidence may "
+    "be missing.\n"
     "- It is valid to report no new milestone this week. Describe recurring blockers and "
     "risks as continuing conditions.\n"
 )

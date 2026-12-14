@@ -23,6 +23,7 @@ table, rules, and examples.
 - Project layout: `src/herald/cli.py` (argument parsing + entry point),
   `src/herald/config.py` (`UserPrefs`, prefs loading, cache, path resolution),
   `src/herald/app.py` (the interactive app), `src/herald/gather.py`
-  (Jira/GitHub data gathering), `src/herald/llm.py` (drafting), `tests/`
-  (pytest suite). See [README.md](README.md#project-structure) for the full
-  tree.
+  (Jira/GitHub data gathering), `src/herald/llm.py` (drafting),
+  `src/herald/status_analysis/` (bundled gatherer and R/Y/G methodology
+  absorbed from ai-helpers), `tests/` (pytest suite). See
+  [README.md](README.md#project-structure) for the full tree.
