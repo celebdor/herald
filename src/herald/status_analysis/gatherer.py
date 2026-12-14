@@ -1,7 +1,8 @@
 """Status-analysis data gatherer for weekly status updates.
 
 Fetches Jira issues, descendants, changelogs, and linked GitHub PR data,
-and writes a manifest plus per-issue JSON files for drafting.
+writes per-issue JSON files, and returns the manifest for the caller
+to persist.
 
 This module is used in-process by herald: it performs no credential
 lookup, CLI parsing, or logging configuration of its own.
@@ -19,26 +20,14 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any, Set, Callable, AsyncIterator, Tuple
 from urllib.parse import urlparse
 
+import aiohttp
+
 from .adf import adf_to_text as _adf_to_text
 
 
 logger = logging.getLogger(__name__)
 
 
-# Try to import aiohttp, fall back to requests if not available
-try:
-    import aiohttp
-    HAS_AIOHTTP = True
-except ImportError:
-    HAS_AIOHTTP = False
-    logger.warning("aiohttp not available. Install with: pip install aiohttp")
-    logger.warning("Falling back to synchronous requests (slower)")
-    try:
-        import requests
-    except ImportError as exc:
-        raise ImportError(
-            "Either aiohttp or requests is required to gather status data"
-        ) from exc
 
 
 # =============================================================================
@@ -396,68 +385,38 @@ class JiraClient:
                 # Log the request at debug level
                 logger.debug(f"Jira {method} request #{self.request_count}: {url[:100]}...")
 
-                if HAS_AIOHTTP and self.session:
-                    try:
-                        if method == "POST":
-                            req_ctx = self.session.post(url, headers=self._get_headers(), json=json_body)
-                        else:
-                            req_ctx = self.session.get(url, headers=self._get_headers())
-                        async with req_ctx as resp:
-                            if resp.status == 200:
-                                logger.debug(f"Jira request #{self.request_count} succeeded")
-                                return await resp.json()
-                            elif resp.status == 401:
-                                raise ValueError(
-                                    "Jira authentication failed (401). "
-                                    "Check JIRA_API_TOKEN and JIRA_USERNAME."
-                                )
-                            elif resp.status == 404:
-                                logger.debug(f"Jira request #{self.request_count} returned 404")
-                                return None
-                            elif resp.status == 429:
-                                if attempt >= 5:
-                                    logger.error("Rate limited by Jira! Max retries (5) exceeded.")
-                                    return None
-                                logger.warning(f"Rate limited by Jira! Waiting 30 seconds... (retry {attempt + 1}/5)")
-                                # Fall through to sleep outside semaphore
-                            else:
-                                text = await resp.text()
-                                logger.warning(f"Jira API returned {resp.status}: {text[:200]}")
-                                return None
-                    except ValueError:
-                        raise
-                    except Exception as e:
-                        logger.error(f"Error fetching {url}: {e}")
-                        return None
-                else:
-                    # Synchronous fallback
-                    try:
-                        if method == "POST":
-                            response = requests.post(url, headers=self._get_headers(), json=json_body, timeout=30)
-                        else:
-                            response = requests.get(url, headers=self._get_headers(), timeout=30)
-                        if response.status_code == 200:
+                try:
+                    if method == "POST":
+                        req_ctx = self.session.post(url, headers=self._get_headers(), json=json_body)
+                    else:
+                        req_ctx = self.session.get(url, headers=self._get_headers())
+                    async with req_ctx as resp:
+                        if resp.status == 200:
                             logger.debug(f"Jira request #{self.request_count} succeeded")
-                            return response.json()
-                        elif response.status_code == 401:
+                            return await resp.json()
+                        elif resp.status == 401:
                             raise ValueError(
                                 "Jira authentication failed (401). "
                                 "Check JIRA_API_TOKEN and JIRA_USERNAME."
                             )
-                        elif response.status_code == 429:
+                        elif resp.status == 404:
+                            logger.debug(f"Jira request #{self.request_count} returned 404")
+                            return None
+                        elif resp.status == 429:
                             if attempt >= 5:
                                 logger.error("Rate limited by Jira! Max retries (5) exceeded.")
                                 return None
                             logger.warning(f"Rate limited by Jira! Waiting 30 seconds... (retry {attempt + 1}/5)")
                             # Fall through to sleep outside semaphore
                         else:
-                            logger.warning(f"Jira API returned {response.status_code}")
+                            text = await resp.text()
+                            logger.warning(f"Jira API returned {resp.status}: {text[:200]}")
                             return None
-                    except ValueError:
-                        raise
-                    except Exception as e:
-                        logger.error(f"Error fetching {url}: {e}")
-                        return None
+                except ValueError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Error fetching {url}: {e}")
+                    return None
 
             # Sleep outside semaphore for rate-limit retries
             await asyncio.sleep(30)
@@ -1006,41 +965,23 @@ class GitHubClient:
         for attempt in range(1, self.retry_attempts + 1):
             async with self.semaphore:
                 try:
-                    if HAS_AIOHTTP:
-                        async with session.post(
-                            self.GRAPHQL_URL,
-                            headers=self._get_headers(),
-                            json={"query": query},
-                            timeout=aiohttp.ClientTimeout(total=60),
-                        ) as resp:
-                            if resp.status in (502, 503, 504):
-                                error = f"GitHub API error {resp.status}"
-                            elif resp.status != 200:
-                                text = await resp.text()
-                                logger.error(
-                                    f"{context}: GitHub API error "
-                                    f"{resp.status}: {text[:500]}"
-                                )
-                                return None
-                            else:
-                                return await resp.json()
-                    else:
-                        response = requests.post(
-                            self.GRAPHQL_URL,
-                            headers=self._get_headers(),
-                            json={"query": query},
-                            timeout=60,
-                        )
-                        if response.status_code in (502, 503, 504):
-                            error = f"GitHub API error {response.status_code}"
-                        elif response.status_code != 200:
+                    async with session.post(
+                        self.GRAPHQL_URL,
+                        headers=self._get_headers(),
+                        json={"query": query},
+                        timeout=aiohttp.ClientTimeout(total=60),
+                    ) as resp:
+                        if resp.status in (502, 503, 504):
+                            error = f"GitHub API error {resp.status}"
+                        elif resp.status != 200:
+                            text = await resp.text()
                             logger.error(
                                 f"{context}: GitHub API error "
-                                f"{response.status_code}"
+                                f"{resp.status}: {text[:500]}"
                             )
                             return None
                         else:
-                            return response.json()
+                            return await resp.json()
                 except asyncio.TimeoutError:
                     error = "Request timeout"
                 except Exception as e:
@@ -1768,16 +1709,11 @@ class StatusDataGatherer:
         logger.debug(f"Config: project={self.config.project}, component={self.config.component}")
         logger.debug(f"Date range: {self.config.date_range.start} to {self.config.date_range.end}")
 
-        if HAS_AIOHTTP:
-            logger.debug("Using aiohttp for async HTTP requests")
-            async with aiohttp.ClientSession() as session:
-                self.jira.session = session
-                return await self._gather_internal(session)
-        else:
-            logger.debug("Using requests for sync HTTP requests")
-            return await self._gather_internal(None)
+        async with aiohttp.ClientSession() as session:
+            self.jira.session = session
+            return await self._gather_internal(session)
 
-    async def _gather_internal(self, session: Optional[aiohttp.ClientSession]) -> Dict[str, Any]:
+    async def _gather_internal(self, session: aiohttp.ClientSession) -> Dict[str, Any]:
         """Internal gathering logic."""
         start_time = datetime.now()
 
@@ -1921,7 +1857,7 @@ class StatusDataGatherer:
 
         # Step 7: Fetch PR data from GitHub
         logger.info("Step 7/8: Fetching PR data from GitHub")
-        if session and pr_refs_map:
+        if pr_refs_map:
             # The window's membership is date-based in UTC, so page PR
             # activity back to UTC midnight of the first day.
             window_start = datetime(
@@ -1938,10 +1874,7 @@ class StatusDataGatherer:
         else:
             pr_data_map = {}
             missing_pr_urls = []
-            if not session:
-                logger.warning("  No aiohttp session - skipping GitHub PR fetch")
-            elif not pr_refs_map:
-                logger.debug("  No PR URLs found - nothing to fetch")
+            logger.debug("  No PR URLs found - nothing to fetch")
         logger.info(f"  Fetched data for {len(pr_data_map)} PRs")
 
         # Step 8: Build output
@@ -2180,11 +2113,9 @@ class StatusDataGatherer:
             },
         }
 
-        # Write manifest
-        manifest_file = output_dir / "manifest.json"
-        with open(manifest_file, "w") as f:
-            json.dump(manifest, f, indent=2)
-        logger.debug(f"Wrote manifest to {manifest_file}")
-        logger.info(f"Output: {len(issue_entries)} issue files + manifest.json")
+        # The caller owns manifest.json: a single-issue refresh must merge
+        # into the existing manifest, and an empty gather must not replace
+        # it, so writing it here would clobber data the caller still needs.
+        logger.info(f"Output: {len(issue_entries)} issue files")
 
         return manifest

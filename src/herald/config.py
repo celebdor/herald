@@ -93,6 +93,8 @@ def resolve_columns(columns) -> list[ReviewColumn]:
     if len({column.key for column in resolved}) != len(resolved):
         raise ValueError("[tui] columns must not contain duplicate names or field references")
     return resolved
+
+
 def _coerce_optional_positive_int(value: object, key: str) -> Optional[int]:
     """Return a positive integer, or None to use the gatherer's default."""
     if value is None:
@@ -151,6 +153,8 @@ def load_prefs(path: Optional[Path] = None) -> UserPrefs:
     if not isinstance(tui, dict):
         raise ValueError("[tui] must be a table")
     gather = data.get("gather", {})
+    if not isinstance(gather, dict):
+        raise ValueError("[gather] must be a table")
     return UserPrefs(
         model=llm.get("model", "claude-sonnet-5"),
         max_tokens=_coerce_max_tokens(llm.get("max_tokens")),

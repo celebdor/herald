@@ -1113,5 +1113,142 @@ class ChangelogRecoveryTests(unittest.IsolatedAsyncioTestCase):
             )
 
 
+
+class OutputContractTests(unittest.TestCase):
+    """The gatherer writes per-issue files; the caller owns manifest.json.
+
+    herald merges single-issue refreshes into the existing manifest and
+    refuses to persist empty gathers, which only works if the gatherer
+    never writes the manifest file itself.
+    """
+
+    def test_build_manifest_does_not_write_manifest_file(self) -> None:
+        gatherer = make_gatherer()
+        root_issues = [{"key": "TEST-1", "fields": {"summary": "s"}}]
+
+        manifest = gatherer._build_manifest(root_issues, {}, {}, {}, datetime.now())
+
+        output_dir = gatherer.config.output_dir
+        self.assertFalse((output_dir / "manifest.json").exists())
+        self.assertEqual([i["key"] for i in manifest["issues"]], ["TEST-1"])
+        self.assertEqual(manifest["schema_version"], g.MANIFEST_SCHEMA_VERSION)
+
+    def test_build_manifest_writes_versioned_issue_files(self) -> None:
+        gatherer = make_gatherer()
+        root_issues = [
+            {"key": "TEST-1", "fields": {"summary": "a"}},
+            {"key": "TEST-2", "fields": {"summary": "b"}},
+        ]
+
+        gatherer._build_manifest(root_issues, {}, {}, {}, datetime.now())
+
+        issues_dir = gatherer.config.output_dir / "issues"
+        for key in ("TEST-1", "TEST-2"):
+            data = json.loads((issues_dir / f"{key}.json").read_text())
+            self.assertEqual(data["schema_version"], g.MANIFEST_SCHEMA_VERSION)
+            # Coverage fields are required by the manifest schema.
+            self.assertIn("events_in_window_complete", data)
+            self.assertIn("missing_prs", data)
+            self.assertIn("prs", data)
+
+    def test_empty_gather_writes_nothing(self) -> None:
+        gatherer = make_gatherer()
+
+        manifest = gatherer._build_manifest([], {}, {}, {}, datetime.now())
+
+        output_dir = gatherer.config.output_dir
+        self.assertEqual(manifest["issues"], [])
+        self.assertFalse((output_dir / "manifest.json").exists())
+        self.assertEqual(list((output_dir / "issues").glob("*.json")), [])
+
+
+class GatherPipelineTests(unittest.IsolatedAsyncioTestCase):
+    """End-to-end _gather_internal with the network clients stubbed out."""
+
+    def _stub_jira(self, gatherer, root_issues) -> None:
+        async def search_issues(jql, fields, max_results):
+            return root_issues
+
+        async def no_op(*args, **kwargs):
+            return None
+
+        async def descendants(root_keys):
+            return {key: [] for key in root_keys}
+
+        async def issues_batch(keys, fields):
+            return {}
+
+        async def changelogs(keys, not_older_than=None):
+            return {key: [] for key in keys}
+
+        async def remote_links(keys):
+            return {key: [] for key in keys}
+
+        gatherer.jira.search_issues = search_issues
+        gatherer._expand_truncated_comments = no_op
+        gatherer._fetch_descendants = descendants
+        gatherer.jira.fetch_issues_batch = issues_batch
+        gatherer._fetch_changelogs_complete = changelogs
+        gatherer.jira.find_last_change_matching = no_op
+        gatherer.jira.fetch_remote_links_batch = remote_links
+
+    async def test_gather_opens_aiohttp_session_for_both_clients(self) -> None:
+        gatherer = make_gatherer()
+        seen = {}
+
+        async def fake_internal(session):
+            seen["session"] = session
+            seen["jira_session"] = gatherer.jira.session
+            return {"issues": []}
+
+        gatherer._gather_internal = fake_internal
+        await gatherer.gather()
+
+        self.assertIsInstance(seen["session"], g.aiohttp.ClientSession)
+        self.assertIs(seen["jira_session"], seen["session"])
+
+    async def test_linked_prs_are_always_fetched_from_github(self) -> None:
+        """No code path may silently skip GitHub when PRs are linked."""
+        gatherer = make_gatherer()
+        url = "https://github.com/o/r/pull/7"
+        self._stub_jira(gatherer, [{
+            "key": "TEST-1",
+            "fields": {"summary": "s", "description": f"see {url}"},
+        }])
+        calls = []
+
+        async def get_prs_batch(session, pr_refs, not_older_than=None):
+            calls.append((session, [ref.url for ref in pr_refs], not_older_than))
+            return {}, [url]
+
+        gatherer.github.get_prs_batch = get_prs_batch
+        session = mock.sentinel.session
+
+        manifest = await gatherer._gather_internal(session)
+
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], session)
+        self.assertEqual(calls[0][1], [url])
+        self.assertEqual(
+            calls[0][2], datetime(2026, 2, 1, tzinfo=timezone.utc)
+        )
+        # The unfetched PR is reported, and the gatherer left manifest
+        # persistence to the caller.
+        self.assertEqual(manifest["stats"]["total_missing_prs"], 1)
+        self.assertFalse(
+            (gatherer.config.output_dir / "manifest.json").exists()
+        )
+
+    async def test_no_linked_prs_skips_github(self) -> None:
+        gatherer = make_gatherer()
+        self._stub_jira(gatherer, [{"key": "TEST-1", "fields": {"summary": "s"}}])
+        gatherer.github.get_prs_batch = mock.AsyncMock()
+
+        manifest = await gatherer._gather_internal(mock.sentinel.session)
+
+        gatherer.github.get_prs_batch.assert_not_awaited()
+        self.assertEqual([i["key"] for i in manifest["issues"]], ["TEST-1"])
+
+
 if __name__ == "__main__":
     unittest.main()

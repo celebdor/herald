@@ -1046,7 +1046,14 @@ def _review_shim(**overrides):
         app=SimpleNamespace(notify=MagicMock()),
     )
     values.update(overrides)
-    return SimpleNamespace(**values)
+    shim = SimpleNamespace(**values)
+    # Real helper, so refresh tests exercise the warning toast path.
+    shim._notify_gather_warnings = (
+        lambda warnings, title: ReviewScreen._notify_gather_warnings(
+            shim, warnings, title
+        )
+    )
+    return shim
 
 
 def test_request_changes_retries_truncation_with_doubled_cap(monkeypatch):

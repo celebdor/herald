@@ -140,7 +140,7 @@ writing_rules = [
 [jira]
 url = "https://redhat.atlassian.net"
 target_version_field = "customfield_10855"
-# skills_dir = "~/src/ai-helpers/plugins/jira/skills/status-analysis"
+# skills_dir = "~/herald-methodology"  # replacement methodology docs
 
 [tui]
 columns = ["key", "summary", "target_version", "color", "action"]
@@ -336,8 +336,10 @@ The methodology documents resolve in this order:
 2. `HERALD_SKILLS_DIR` environment variable
 3. The bundled copy inside the herald package
 
-`skills_dir` and `HERALD_SKILLS_DIR` remain available for point-in-time
-methodology experiments; they do not affect the gatherer code.
+`skills_dir` and `HERALD_SKILLS_DIR` name a directory containing replacement
+`activity-analysis.md` and `formatting.md` files, for point-in-time
+methodology experiments; they do not affect the gatherer code. Both overrides
+are slated for removal once the methodology is consolidated.
 
 ## Usage
 

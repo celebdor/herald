@@ -94,7 +94,7 @@ prompt.
 
 | Artifact | Writer | Consumers |
 | --- | --- | --- |
-| `<date-dir>/manifest.json` | Bundled gatherer; Herald stamps `gathered_at` and per-issue capture times, then merges single-issue refresh manifests | Gather-cache loader, pipeline issue list, temporal prompt context |
+| `<date-dir>/manifest.json` | Herald only — the gatherer returns the manifest without writing it. Herald stamps `gathered_at` and per-issue capture times, merges single-issue refreshes into the existing file, and never persists a zero-issue gather | Gather-cache loader, pipeline issue list, temporal prompt context |
 | `<date-dir>/issues/<key>.json` | Bundled gatherer | Draft pruning, previous-status display, refresh, optional coding agent |
 | `<state-dir>/drafts/<output-dir-id>/<date>/drafts.json` | Herald | Batch reuse, review edits/revisions |
 | `<state-dir>/drafts/<output-dir-id>/<date>/draft_inputs.json` | Herald | Confirms that a saved draft matches the exact current pruned evidence input |

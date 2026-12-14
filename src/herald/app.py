@@ -22,6 +22,7 @@ from textual.binding import Binding
 from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Input, ProgressBar, RichLog, Static
+from rich.markup import escape
 
 from .agent import _resolve_coding_agent, _run_agent_interactive
 from .config import DEFAULT_MAX_TOKENS, UserPrefs, default_output_dir
@@ -29,6 +30,7 @@ from .gather import (
     _drafts_path,
     _prune_issue,
     batch_draft,
+    is_gather_warning,
     load_current_statuses,
     run_gather,
     save_drafts,
@@ -96,6 +98,30 @@ class ReviewResult:
     text: str
     publication_state: str = "pending"  # "pending", "published", "failed", "unconfirmed"
     publication_error: Optional[str] = None
+
+
+_MAX_GATHER_WARNINGS_SHOWN = 3
+
+
+def _gather_warning_sink():
+    """Return (warnings, line_callback) collecting gather warnings."""
+    warnings: list[str] = []
+
+    async def collect(line: str) -> None:
+        if is_gather_warning(line):
+            warnings.append(line)
+
+    return warnings, collect
+
+
+def _summarize_gather_warnings(warnings: list[str]) -> str:
+    """Render the first few gather warnings plus a count of the rest."""
+    shown = warnings[:_MAX_GATHER_WARNINGS_SHOWN]
+    text = "\n".join(shown)
+    hidden = len(warnings) - len(shown)
+    if hidden:
+        text += f"\n(+{hidden} more)"
+    return text
 
 
 def edit_in_editor(draft_text: str) -> Optional[str]:
@@ -1175,6 +1201,15 @@ class ReviewScreen(Screen):
         inp.display = True
         inp.focus()
 
+    def _notify_gather_warnings(self, warnings: list[str], title: str) -> None:
+        """Show gatherer warnings from a refresh in a single toast."""
+        if not warnings:
+            return
+        self.app.notify(
+            _summarize_gather_warnings(warnings),
+            title=title, severity="warning", markup=False,
+        )
+
     def action_refresh(self) -> None:
         key = self._current_key()
         if not key or not self.args:
@@ -1190,12 +1225,17 @@ class ReviewScreen(Screen):
         draft_panel = self.query_one("#draft-panel", RichLog)
         draft_panel.loading = True
         self._update_cell(key, "action", "Refreshing…")
+        warnings, collect_warnings = _gather_warning_sink()
         try:
-            date_dir, manifest = await run_gather(
-                self.args,
-                getattr(self.args, "output_dir", default_output_dir()),
-                refresh=True, issue_keys=[key], prefs=self.prefs,
-            )
+            try:
+                date_dir, manifest = await run_gather(
+                    self.args,
+                    getattr(self.args, "output_dir", default_output_dir()),
+                    line_callback=collect_warnings,
+                    refresh=True, issue_keys=[key], prefs=self.prefs,
+                )
+            finally:
+                self._notify_gather_warnings(warnings, f"Gather warnings for {key}")
 
             self.date_dir = date_dir
             self._update_issue_metadata(manifest["issues"])
@@ -1256,10 +1296,15 @@ class ReviewScreen(Screen):
             self._update_cell(issue["key"], "action", "Refreshing…")
         try:
             output_dir = getattr(self.args, "output_dir", default_output_dir())
-            date_dir, manifest = await run_gather(
-                self.args, output_dir,
-                refresh=True, prefs=self.prefs,
-            )
+            warnings, collect_warnings = _gather_warning_sink()
+            try:
+                date_dir, manifest = await run_gather(
+                    self.args, output_dir,
+                    line_callback=collect_warnings,
+                    refresh=True, prefs=self.prefs,
+                )
+            finally:
+                self._notify_gather_warnings(warnings, "Gather warnings")
             self.date_dir = date_dir
             self._update_issue_metadata(manifest["issues"])
             for issue in self.issues:
@@ -1477,6 +1522,11 @@ class StatusUpdateApp(App):
     def _log(self, message: str) -> None:
         self.query_one(RichLog).write(message)
 
+    async def _log_gather_line(self, line: str) -> None:
+        # Gatherer lines can quote Jira/GitHub text; never let it be
+        # parsed as Rich markup (a stray "[/x]" would raise MarkupError).
+        self._log(escape(line))
+
     def _make_callback(self):
         async def callback(current: int, total: int, message: str) -> None:
             pb = self.query_one("#progress", ProgressBar)
@@ -1493,13 +1543,10 @@ class StatusUpdateApp(App):
             self._set_phase("Gathering data...")
             self._log("Starting data gather...")
 
-            async def _gather_log(line: str) -> None:
-                self._log(line)
-
             refresh = getattr(args, "refresh", False)
             date_dir, manifest = await run_gather(
                 args, args.output_dir,
-                line_callback=_gather_log,
+                line_callback=self._log_gather_line,
                 refresh=refresh,
                 prefs=prefs,
             )

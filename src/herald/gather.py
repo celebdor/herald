@@ -5,7 +5,6 @@ import hashlib
 import json
 import logging
 import os
-import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -179,23 +178,33 @@ def _persist_manifest(date_dir: Path, manifest: dict) -> None:
     path.write_text(json.dumps(manifest, indent=2))
 
 
-def _gather_github_token() -> str:
-    """Return a GitHub token from the environment or the gh CLI."""
+async def _gather_github_token() -> str:
+    """Return a GitHub token from the environment or the gh CLI.
+
+    Runs ``gh`` as an asyncio subprocess so the TUI event loop keeps
+    rendering while the CLI answers.
+    """
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         return token
     try:
-        result = subprocess.run(
-            ["gh", "auth", "token"], capture_output=True, text=True, check=True
+        proc = await asyncio.create_subprocess_exec(
+            "gh", "auth", "token",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-    except (OSError, subprocess.CalledProcessError) as exc:
+        stdout, _ = await proc.communicate()
+    except OSError as exc:
         raise RuntimeError(
             "GITHUB_TOKEN is not set and 'gh auth token' failed"
         ) from exc
-    return result.stdout.strip()
+    token = stdout.decode().strip()
+    if proc.returncode != 0 or not token:
+        raise RuntimeError("GITHUB_TOKEN is not set and 'gh auth token' failed")
+    return token
 
 
-def _gather_config(
+async def _gather_config(
     output_dir: str, args, prefs: Optional[UserPrefs], issue_keys
 ) -> GatherConfig:
     """Translate herald's args and prefs into a GatherConfig."""
@@ -238,7 +247,7 @@ def _gather_config(
         jira_url=prefs.jira_url,
         jira_token=token,
         jira_username=username,
-        github_token=_gather_github_token(),
+        github_token=await _gather_github_token(),
         output_dir=Path(output_dir) / end_date.isoformat(),
         date_range=DateRange(start=start_date, end=end_date),
         assignees=list(getattr(args, "assignee", None) or []),
@@ -272,6 +281,21 @@ def _validate_manifest(manifest: dict) -> None:
             raise ValueError("gather manifest contains an issue without a key")
 
 
+_GATHER_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+_GATHER_WARNING_LEVELS = ("[WARNING]", "[ERROR]", "[CRITICAL]")
+
+
+def is_gather_warning(line: str) -> bool:
+    """Whether a line_callback line reports a problem with the gather.
+
+    Matches gatherer records at WARNING or above (as rendered by
+    _GATHER_LOG_FORMAT) and herald's own "Warning:" messages.
+    """
+    return line.startswith("Warning:") or any(
+        level in line for level in _GATHER_WARNING_LEVELS
+    )
+
+
 class _GatherLogHandler(logging.Handler):
     """Forward gatherer log records to an asyncio queue."""
 
@@ -291,9 +315,7 @@ async def _run_gatherer(config: GatherConfig, line_callback=None) -> dict:
 
     queue: asyncio.Queue = asyncio.Queue()
     handler = _GatherLogHandler(queue)
-    handler.setFormatter(logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"
-    ))
+    handler.setFormatter(logging.Formatter(_GATHER_LOG_FORMAT, datefmt="%H:%M:%S"))
     package_logger = logging.getLogger("herald.status_analysis")
     old_level, old_propagate = package_logger.level, package_logger.propagate
     package_logger.addHandler(handler)
@@ -356,7 +378,7 @@ async def run_gather(
             else:
                 await _warn_unresolved_window(line_callback)
             return date_dir, cached_manifest
-    config = _gather_config(output_dir, args, prefs, issue_keys)
+    config = await _gather_config(output_dir, args, prefs, issue_keys)
     new_manifest = await _run_gatherer(config, line_callback)
     _validate_manifest(new_manifest)
     date_dir = Path(output_dir) / config.date_range.end.isoformat()

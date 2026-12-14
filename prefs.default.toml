@@ -30,12 +30,14 @@ url = "https://redhat.atlassian.net"
 # Falls back to fixVersions when empty. Set to "fixVersions" to use only that field.
 target_version_field = "customfield_10855"
 # The gatherer and R/Y/G methodology are bundled with herald; no clone is
-# performed. skills_dir optionally overrides the methodology documents (not
-# the gatherer code) for experiments:
+# performed. skills_dir optionally points at a directory holding replacement
+# activity-analysis.md and formatting.md files (not the gatherer code), for
+# experimenting with the methodology. Resolution order:
 #   1. skills_dir here
 #   2. HERALD_SKILLS_DIR env var
 #   3. The bundled copy inside the herald package
-# skills_dir = "~/src/ai-helpers/plugins/jira/skills/status-analysis"
+# This override is slated for removal once the methodology is consolidated.
+# skills_dir = "~/herald-methodology"
 
 [tui]
 # Visible review columns, in display order. Omit a name to hide its column.
