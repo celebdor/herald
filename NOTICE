@@ -9,8 +9,7 @@ derived files are:
 
     src/herald/status_analysis/gatherer.py
     src/herald/status_analysis/adf.py
-    src/herald/status_analysis/activity-analysis.md
-    src/herald/status_analysis/formatting.md
+    src/herald/status_analysis/methodology.md
     tests/test_gather_status_data.py
 
 Herald evolves these files independently of upstream.
