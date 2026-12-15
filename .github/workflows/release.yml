@@ -2,7 +2,8 @@ name: Release
 
 # Pushing a vX.Y.Z tag builds herald-tui, publishes it to PyPI through
 # Trusted Publishing (no API token), and creates a GitHub Release with the
-# same artifacts attached.
+# same artifacts attached. Release notes are generated from the Conventional
+# Commits since the previous tag with git-cliff (see cliff.toml).
 
 on:
   push:
@@ -60,17 +61,31 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # git-cliff walks history back to the previous tag
+
       - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
 
+      - name: Generate changelog from Conventional Commits
+        id: cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: v2.14.2
+          config: cliff.toml
+          args: --latest
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$GITHUB_REF_NAME" dist/*
-          --repo "$GITHUB_REPOSITORY"
-          --title "$GITHUB_REF_NAME"
-          --generate-notes
-          --verify-tag
+          CHANGELOG: ${{ steps.cliff.outputs.content }}
+        run: |
+          printf '%s\n' "$CHANGELOG" > "$RUNNER_TEMP/RELEASE_NOTES.md"
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/RELEASE_NOTES.md" \
+            --verify-tag
