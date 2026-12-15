@@ -76,7 +76,10 @@ jobs:
         with:
           version: v2.14.2
           config: cliff.toml
-          args: --latest
+          # --current renders the release for the tag that triggered this run.
+          # --latest would instead pick the newest tag by date, which can be a
+          # different release when tags are pushed together or a job is re-run.
+          args: --current
 
       - name: Create GitHub Release
         env:
@@ -84,6 +87,12 @@ jobs:
           CHANGELOG: ${{ steps.cliff.outputs.content }}
         run: |
           printf '%s\n' "$CHANGELOG" > "$RUNNER_TEMP/RELEASE_NOTES.md"
+          previous_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          if [ -n "$previous_tag" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+              "$GITHUB_REPOSITORY" "$previous_tag" "$GITHUB_REF_NAME" \
+              >> "$RUNNER_TEMP/RELEASE_NOTES.md"
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \

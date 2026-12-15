@@ -9,8 +9,10 @@ header = ""
 trim = true
 
 # Tera template rendered per release. Commits are grouped by their parsed
-# group (the hidden <!-- N --> markers force parser order), the scope is
-# shown in italics and breaking changes are flagged.
+# group; `commit_parsers_groups` fixes the section order (Features, Bug Fixes,
+# ..., Other). The hidden <!-- N --> markers in the group names only make that
+# order explicit in the config and are stripped for display by `striptags`.
+# The scope is shown in italics and breaking changes are flagged.
 body = """
 {% for entry in commits | commit_groups(groups=commit_parsers_groups) %}\
 ## {{ entry.group | striptags | trim | upper_first }}
