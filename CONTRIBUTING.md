@@ -53,6 +53,11 @@ fix(config): expire gather cache at UTC day boundary
 docs: document profile keys in the README
 ```
 
+Release notes for each tag are generated from these commits with
+[git-cliff](https://git-cliff.org) (see `cliff.toml` and
+`.github/workflows/release.yml`): each type becomes a section of the
+GitHub Release notes, so the subject line you write is what readers see.
+
 ## Development setup
 
 ```bash

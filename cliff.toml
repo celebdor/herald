@@ -1,0 +1,52 @@
+# git-cliff configuration — generates release notes from Conventional Commits.
+# Modeled on openshift/hypershift's cliff.toml. The sections and their
+# commit parsers mirror the allowed types documented in CONTRIBUTING.md.
+# Docs: https://git-cliff.org/docs/configuration
+
+[changelog]
+header = ""
+# Remove leading/trailing whitespace from the rendered body.
+trim = true
+
+# Tera template rendered per release. Commits are grouped by their parsed
+# group; `commit_parsers_groups` fixes the section order (Features, Bug Fixes,
+# ..., Other). The hidden <!-- N --> markers in the group names only make that
+# order explicit in the config and are stripped for display by `striptags`.
+# The scope is shown in italics and breaking changes are flagged.
+body = """
+{% for entry in commits | commit_groups(groups=commit_parsers_groups) %}\
+## {{ entry.group | striptags | trim | upper_first }}
+{% for commit in entry.commits %}\
+- {% if commit.scope %}*({{ commit.scope }})* {% endif %}\
+{% if commit.breaking %}[**BREAKING**] {% endif %}\
+{{ commit.message | split(pat="\n") | first | trim }}
+{% endfor %}\
+{% endfor %}\
+"""
+
+[git]
+conventional_commits = true
+# Keep non-conventional commits visible (they fall into "Other") instead
+# of hiding them.
+filter_unconventional = false
+split_commits = false
+filter_commits = false
+tag_pattern = "v[0-9].*"
+topo_order = false
+sort_commits = "oldest"
+commit_parsers = [
+  { message = "^feat", group = "<!-- 0 -->🚀 Features" },
+  { message = "^fix", group = "<!-- 1 -->🐛 Bug Fixes" },
+  { message = "^perf", group = "<!-- 2 -->⚡ Performance" },
+  { message = "^refactor", group = "<!-- 3 -->♻️ Refactoring" },
+  { message = "^test", group = "<!-- 4 -->🧪 Testing" },
+  { message = "^docs", group = "<!-- 5 -->📖 Documentation" },
+  { message = "^build", group = "<!-- 6 -->📦 Build" },
+  { message = "^ci", group = "<!-- 7 -->👷 CI" },
+  { message = "^chore", group = "<!-- 8 -->🧹 Chores" },
+  { message = "^revert", group = "<!-- 9 -->⏪ Reverts" },
+  # GitHub merge commits carry PR titles/bodies, not the change itself.
+  { message = "^Merge", skip = true },
+  # Anything non-conventional still shows up rather than being dropped.
+  { message = ".*", group = "<!-- 10 -->🔀 Other" },
+]

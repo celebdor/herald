@@ -2,7 +2,8 @@ name: Release
 
 # Pushing a vX.Y.Z tag builds herald-tui, publishes it to PyPI through
 # Trusted Publishing (no API token), and creates a GitHub Release with the
-# same artifacts attached.
+# same artifacts attached. Release notes are generated from the Conventional
+# Commits since the previous tag with git-cliff (see cliff.toml).
 
 on:
   push:
@@ -60,17 +61,40 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # git-cliff walks history back to the previous tag
+
       - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
 
+      - name: Generate changelog from Conventional Commits
+        id: cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: v2.14.2
+          config: cliff.toml
+          # --current renders the release for the tag that triggered this run.
+          # --latest would instead pick the newest tag by date, which can be a
+          # different release when tags are pushed together or a job is re-run.
+          args: --current
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$GITHUB_REF_NAME" dist/*
-          --repo "$GITHUB_REPOSITORY"
-          --title "$GITHUB_REF_NAME"
-          --generate-notes
-          --verify-tag
+          CHANGELOG: ${{ steps.cliff.outputs.content }}
+        run: |
+          printf '%s\n' "$CHANGELOG" > "$RUNNER_TEMP/RELEASE_NOTES.md"
+          previous_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          if [ -n "$previous_tag" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+              "$GITHUB_REPOSITORY" "$previous_tag" "$GITHUB_REF_NAME" \
+              >> "$RUNNER_TEMP/RELEASE_NOTES.md"
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/RELEASE_NOTES.md" \
+            --verify-tag
