@@ -1411,7 +1411,7 @@ class ReviewScreen(Screen):
             revised = await call_with_truncation_retry(
                 lambda cap: request_changes_api(
                     self.client, self.model, draft, summary, instruction, self.usage,
-                    max_tokens=cap,
+                    max_tokens=cap, prefs=self.prefs,
                 ),
                 self.max_tokens,
                 on_retry=lambda cap: self.app.notify(

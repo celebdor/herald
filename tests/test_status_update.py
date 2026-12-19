@@ -32,10 +32,9 @@ from herald.config import (
     MAX_CONFIGURED_MAX_TOKENS,
     UserPrefs,
     _cache_key,
-    bundled_skills_dir,
     default_output_dir,
-    find_skills_dir,
     load_prefs,
+    methodology_path,
 )
 from herald.gather import (
     _ensure_reporting_window,
@@ -60,6 +59,7 @@ from herald.llm import (
     build_system_prompt,
     call_with_truncation_retry,
     draft_ryg,
+    load_methodology,
     request_changes_api,
 )
 
@@ -83,40 +83,60 @@ def _isolate_draft_state(tmp_path, monkeypatch):
 # ─── build_system_prompt ─────────────────────────────────────────────────────
 
 
-def test_build_system_prompt_includes_skill_docs(tmp_path):
-    activity = "# Activity Analysis\n\nGreen means on-track."
-    formatting = "# Formatting\n\n* Color Status: Green"
-    (tmp_path / "activity-analysis.md").write_text(activity)
-    (tmp_path / "formatting.md").write_text(formatting)
+def test_build_system_prompt_includes_methodology():
+    methodology = load_methodology()
     prefs = UserPrefs(writing_rules=["No fractions"])
 
-    with patch("herald.llm.find_skills_dir", return_value=tmp_path):
-        prompt = build_system_prompt(prefs)
+    prompt = build_system_prompt(prefs)
 
-    assert activity in prompt
-    assert formatting in prompt
+    assert "You are a Jira status analyst" in prompt
+    assert methodology in prompt
     assert "No fractions" in prompt
-    # Canonical docs must come before user rules
-    assert prompt.index(activity) < prompt.index("No fractions")
+    # The methodology must come before user rules
+    assert prompt.index(methodology) < prompt.index("No fractions")
+    # Key normative rules are part of the bundled methodology
     assert "output starts with `* Color Status:`" in prompt
+    assert "owner/repo#number" in prompt
 
 
-def test_build_system_prompt_no_user_rules(tmp_path):
-    (tmp_path / "activity-analysis.md").write_text("analysis")
-    (tmp_path / "formatting.md").write_text("formatting")
-    prefs = UserPrefs()
-
-    with patch("herald.llm.find_skills_dir", return_value=tmp_path):
-        prompt = build_system_prompt(prefs)
-
+def test_build_system_prompt_no_user_rules():
+    prompt = build_system_prompt(UserPrefs())
     assert "Additional writing rules" not in prompt
 
 
-def test_build_system_prompt_missing_files_silently_skipped(tmp_path):
+def test_build_system_prompt_missing_methodology_raises(tmp_path):
     prefs = UserPrefs()
-    with patch("herald.llm.find_skills_dir", return_value=tmp_path):
-        prompt = build_system_prompt(prefs)
+    with patch("herald.llm.methodology_path", return_value=tmp_path / "gone.md"):
+        with pytest.raises(FileNotFoundError, match="methodology not found"):
+            build_system_prompt(prefs)
+
+
+def test_build_system_prompt_uses_configured_methodology(tmp_path):
+    custom = "# My Methodology\n\n* Color Status: Red|Yellow|Green"
+    custom_file = tmp_path / "herald-methodology.md"
+    custom_file.write_text(custom)
+    prefs = UserPrefs(methodology=str(custom_file))
+
+    prompt = build_system_prompt(prefs)
+
     assert "You are a Jira status analyst" in prompt
+    assert custom in prompt
+    # The bundled document is fully replaced by the override
+    assert load_methodology() not in prompt
+
+
+def test_build_system_prompt_missing_override_raises(tmp_path):
+    prefs = UserPrefs(methodology=str(tmp_path / "gone.md"))
+    with pytest.raises(FileNotFoundError, match=r"\[llm\] methodology file not found"):
+        build_system_prompt(prefs)
+
+
+def test_build_system_prompt_empty_override_raises(tmp_path):
+    custom_file = tmp_path / "empty.md"
+    custom_file.write_text("  \n")
+    prefs = UserPrefs(methodology=str(custom_file))
+    with pytest.raises(ValueError, match=r"\[llm\] methodology file is empty"):
+        build_system_prompt(prefs)
 
 
 # ─── stop_reason handling ────────────────────────────────────────────────────
@@ -262,6 +282,41 @@ def test_request_changes_api_sends_configured_max_tokens_and_raises_on_truncatio
     assert usage.calls == 1
 
 
+def test_request_changes_api_uses_configured_methodology(tmp_path):
+    custom = "# My Methodology\n\nCustom revision rules"
+    custom_file = tmp_path / "herald-methodology.md"
+    custom_file.write_text(custom)
+    captured = {}
+
+    class Messages:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                content=[SimpleNamespace(text="* Color Status: Green\n  * ok")],
+                usage=SimpleNamespace(
+                    input_tokens=1,
+                    output_tokens=1,
+                    cache_creation_input_tokens=0,
+                    cache_read_input_tokens=0,
+                ),
+            )
+
+    asyncio.run(
+        request_changes_api(
+            SimpleNamespace(messages=Messages()),
+            "model",
+            "draft",
+            "summary",
+            "instruction",
+            TokenUsage(),
+            prefs=UserPrefs(methodology=str(custom_file)),
+        )
+    )
+    assert custom in captured["system"]
+    assert "revising a Jira R/Y/G status update" in captured["system"]
+
+
 # ─── load_prefs ──────────────────────────────────────────────────────────────
 
 
@@ -292,11 +347,11 @@ def test_load_prefs_from_toml(tmp_path):
 [llm]
 model = "claude-haiku-4-5"
 max_tokens = 4096
+methodology = "/custom/methodology.md"
 writing_rules = ["No fractions", "No percentages"]
 
 [jira]
 url = "https://example.atlassian.net"
-skills_dir = "/custom/skills"
 
 [profiles.myprofile]
 project = "TEST"
@@ -308,9 +363,9 @@ project = "TEST"
 
     assert prefs.model == "claude-haiku-4-5"
     assert prefs.max_tokens == 4096
+    assert prefs.methodology == "/custom/methodology.md"
     assert "No fractions" in prefs.writing_rules
     assert prefs.jira_url == "https://example.atlassian.net"
-    assert prefs.skills_dir == "/custom/skills"
     assert "myprofile" in prefs.profiles
 
 
@@ -1061,7 +1116,7 @@ def test_request_changes_retries_truncation_with_doubled_cap(monkeypatch):
 
     caps = []
 
-    async def fake(client, model, draft, summary, instruction, usage, *, max_tokens):
+    async def fake(client, model, draft, summary, instruction, usage, *, max_tokens, prefs=None):
         caps.append(max_tokens)
         if len(caps) == 1:
             raise TruncatedResponseError("truncated")
@@ -1085,7 +1140,7 @@ def test_request_changes_reports_failure_after_second_truncation(monkeypatch):
     from herald import app as app_module
 
     async def always_truncated(
-        client, model, draft, summary, instruction, usage, *, max_tokens
+        client, model, draft, summary, instruction, usage, *, max_tokens, prefs=None
     ):
         raise TruncatedResponseError("truncated")
 
@@ -1172,43 +1227,15 @@ def test_refresh_reports_failure_after_second_truncation(tmp_path, monkeypatch):
     assert "Refresh failed" in titles
 
 
-# ─── find_skills_dir ─────────────────────────────────────────────────────────
+# ─── bundled methodology ─────────────────────────────────────────────────────
 
 
-def test_find_skills_dir_uses_prefs_skills_dir(tmp_path):
-    fake_skills = tmp_path / "status-analysis"
-    fake_skills.mkdir()
-    prefs = UserPrefs(skills_dir=str(fake_skills))
-    assert find_skills_dir(prefs) == fake_skills
-
-
-def test_find_skills_dir_prefs_missing_path_raises(tmp_path):
-    prefs = UserPrefs(skills_dir=str(tmp_path / "nonexistent"))
-    with pytest.raises(FileNotFoundError, match="skills_dir from prefs not found"):
-        find_skills_dir(prefs)
-
-
-def test_find_skills_dir_env_var(tmp_path):
-    fake_skills = tmp_path / "status-analysis"
-    fake_skills.mkdir()
-    with patch.dict(os.environ, {"HERALD_SKILLS_DIR": str(fake_skills)}):
-        assert find_skills_dir() == fake_skills
-
-
-def test_find_skills_dir_env_var_missing_raises(tmp_path):
-    with patch.dict(os.environ, {"HERALD_SKILLS_DIR": str(tmp_path / "gone")}):
-        with pytest.raises(FileNotFoundError, match="HERALD_SKILLS_DIR not found"):
-            find_skills_dir()
-
-
-def test_find_skills_dir_uses_bundled_copy(monkeypatch):
-    monkeypatch.delenv("HERALD_SKILLS_DIR", raising=False)
-    bundled = find_skills_dir()
-    assert bundled == bundled_skills_dir()
-    assert (bundled / "gatherer.py").is_file()
-    assert (bundled / "adf.py").is_file()
-    assert (bundled / "activity-analysis.md").is_file()
-    assert (bundled / "formatting.md").is_file()
+def test_methodology_path_is_bundled():
+    path = methodology_path()
+    assert path.name == "methodology.md"
+    assert path.is_file()
+    assert (path.parent / "gatherer.py").is_file()
+    assert (path.parent / "adf.py").is_file()
 
 
 def test_bundled_gatherer_imports():

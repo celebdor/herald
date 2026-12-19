@@ -6,48 +6,46 @@ import os
 import sys
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import anthropic
 
 from .config import (
-    DEFAULT_MAX_TOKENS, MAX_CONFIGURED_MAX_TOKENS, UserPrefs, find_skills_dir,
+    DEFAULT_MAX_TOKENS, MAX_CONFIGURED_MAX_TOKENS, UserPrefs, methodology_path,
 )
 
 
-_TEMPORAL_EVIDENCE_RULES = (
-    "Temporal evidence rules:\n"
-    "- Treat only events in `events_in_window` with an event-specific `occurred_at` "
-    "as evidence that an accomplishment happened during this reporting window.\n"
-    "- `carry_forward_context` describes current or historical state. It may support "
-    "a continuing risk or blocker, but does not establish when an accomplishment occurred.\n"
-    "- A pull request's current state or `merged_at` in carry-forward context does not "
-    "make its merge a new accomplishment this week. A dated in-window review or commit "
-    "may be reported as that specific activity.\n"
-    "- A recent comment is evidence that the comment was made, not that older work "
-    "described in it happened during this window.\n"
-    "- Treat `undated_activity` and unknown reporting-window or gather-freshness metadata "
-    "as uncertainty. Do not turn it into a new accomplishment or infer a date.\n"
-    "- `data_coverage` says what the gatherer could not collect. Treat a false or "
-    "null completeness entry as a coverage gap: do not claim a quiet week, a "
-    "complete PR list, or that all activity was reviewed; say what evidence may "
-    "be missing.\n"
-    "- It is valid to report no new milestone this week. Describe recurring blockers and "
-    "risks as continuing conditions.\n"
-)
+def load_methodology(prefs: Optional[UserPrefs] = None) -> str:
+    """Return the R/Y/G methodology text: the replacement named by
+    ``[llm] methodology`` in prefs, or the bundled document.
 
-_RYG_MARKDOWN_FORMAT_RULES = (
-    "Produce only the `ryg_field_markdown` output format for Jira Cloud REST API v3. "
-    "No preamble or explanation; output starts with `* Color Status:`. "
-    "Use standard Markdown bullets: top-level bullets are `* ` and nested bullets "
-    "are `  * ` (two spaces, asterisk, space). Never use Jira wiki-style `**` "
-    "sub-bullets. Render every PR reference as a Markdown link labeled "
-    "`owner/repo#number` and linked to the PR URL in the evidence, using the "
-    "provided `repository` and `url` fields. Never output a bare `#number` or "
-    "shorthand `repo#number`, or put a raw PR URL in parentheses. The URL must "
-    "appear only as the Markdown link target. Do not guess a repository or URL "
-    "when the evidence does not provide one."
-)
+    ``methodology.md`` is the single source of truth for how to interpret
+    gathered evidence and format the draft. A missing file means the
+    installation is broken (or the override points nowhere), so this raises
+    rather than drafting without rules.
+    """
+    if prefs and prefs.methodology:
+        path = Path(prefs.methodology).expanduser()
+        try:
+            text = path.read_text()
+        except FileNotFoundError as e:
+            raise FileNotFoundError(
+                f"[llm] methodology file not found: {path}. "
+                "Fix or remove the setting to use the bundled methodology."
+            ) from e
+        if not text.strip():
+            raise ValueError(f"[llm] methodology file is empty: {path}")
+        return text
+
+    path = methodology_path()
+    try:
+        return path.read_text()
+    except FileNotFoundError as e:
+        raise FileNotFoundError(
+            f"Bundled R/Y/G methodology not found: {path}. "
+            "The herald installation is incomplete; reinstall the package."
+        ) from e
 
 
 LITELLM_PRICING_URL = (
@@ -196,7 +194,7 @@ async def draft_ryg(
 
 async def request_changes_api(
     client, model: str, draft: str, issue_summary: str, instruction: str, usage: TokenUsage,
-    *, max_tokens: int = DEFAULT_MAX_TOKENS,
+    *, max_tokens: int = DEFAULT_MAX_TOKENS, prefs: Optional[UserPrefs] = None,
 ) -> str:
     """Revise a draft via a single Anthropic API call (no tool access)."""
     response = await client.messages.create(
@@ -204,9 +202,8 @@ async def request_changes_api(
         max_tokens=max_tokens,
         system=(
             "You are revising a Jira R/Y/G status update. Output ONLY the revised "
-            "status update in the exact same format.\n\n"
-            + _TEMPORAL_EVIDENCE_RULES
-            + _RYG_MARKDOWN_FORMAT_RULES
+            "status update in the exact same format, following the methodology below.\n\n"
+            + load_methodology(prefs)
         ),
         messages=[{
             "role": "user",
@@ -222,29 +219,19 @@ async def request_changes_api(
 
 
 def build_system_prompt(prefs: UserPrefs) -> str:
-    """Build system prompt from the canonical skill documents.
+    """Build the system prompt from the bundled R/Y/G methodology.
 
-    activity-analysis.md and formatting.md are the single source of truth for
-    R/Y/G rules. Including them verbatim here means the app stays in sync with
-    the Claude Code skill automatically. The prompt is identical across all
-    parallel API calls, so Anthropic's prompt caching applies.
+    methodology.md is the single source of truth for how to interpret the
+    gathered evidence and format the draft. The prompt is identical across
+    all parallel API calls, so Anthropic's prompt caching applies.
     """
-    skills_dir = find_skills_dir(prefs)
     parts = [
         "You are a Jira status analyst producing weekly R/Y/G status updates.",
         "Apply the analysis methodology and output format defined below.\n",
-        _TEMPORAL_EVIDENCE_RULES,
+        load_methodology(prefs),
     ]
-    for filename in ("activity-analysis.md", "formatting.md"):
-        path = skills_dir / filename
-        try:
-            parts.append(f"## {filename}\n\n{path.read_text()}\n")
-        except FileNotFoundError:
-            pass
-
     if prefs.writing_rules:
         rules = "\n".join(f"- {rule}" for rule in prefs.writing_rules)
         parts.append(f"## Additional writing rules (user preferences)\n\n{rules}\n")
 
-    parts.append(_RYG_MARKDOWN_FORMAT_RULES)
     return "\n".join(parts)

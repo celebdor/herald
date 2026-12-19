@@ -132,6 +132,7 @@ Key settings:
 [llm]
 model = "claude-sonnet-5"
 # coding_agent = "claude"   # enables tool-assisted revisions ("claude", "pi", or "opencode")
+# methodology = "~/herald-methodology.md"  # replace the bundled R/Y/G methodology
 writing_rules = [
   "No fractions or ratios like 7/8 or 4/25",
   "No completion percentages",
@@ -140,7 +141,6 @@ writing_rules = [
 [jira]
 url = "https://redhat.atlassian.net"
 target_version_field = "customfield_10855"
-# skills_dir = "~/herald-methodology"  # replacement methodology docs
 
 [tui]
 columns = ["key", "summary", "target_version", "color", "action"]
@@ -321,7 +321,7 @@ How profiles are applied:
 - `--project` and `--component` each take a single value. To cover several
   projects or components, define one profile for each and run them in turn.
 
-### Reporting rules (status-analysis skill)
+### Reporting rules (R/Y/G methodology)
 
 Herald bundles the gatherer and the R/Y/G methodology it uses, derived from
 the `status-analysis` skill in
@@ -330,16 +330,15 @@ adapted in this repository (see [NOTICE](NOTICE)). The gatherer runs
 in-process and the methodology ships inside the package, so a first run needs
 no network access and no `git`.
 
-The methodology documents resolve in this order:
-
-1. `[jira] skills_dir` in `prefs.toml` (explicit override)
-2. `HERALD_SKILLS_DIR` environment variable
-3. The bundled copy inside the herald package
-
-`skills_dir` and `HERALD_SKILLS_DIR` name a directory containing replacement
-`activity-analysis.md` and `formatting.md` files, for point-in-time
-methodology experiments; they do not affect the gatherer code. Both overrides
-are slated for removal once the methodology is consolidated.
+The methodology lives in
+[`src/herald/status_analysis/methodology.md`](src/herald/status_analysis/methodology.md)
+— a single document covering how to interpret the gathered evidence
+(temporal-evidence rules, R/Y/G color criteria) and the exact
+`ryg_field_markdown` draft format. It is the same text the LLM receives as
+its system prompt, for both drafting and revisions. To experiment with
+different rules, set `[llm] methodology` in `prefs.toml` to a single
+Markdown file; herald uses it instead of the bundled document and fails
+fast if the file is missing or empty.
 
 ## Usage
 

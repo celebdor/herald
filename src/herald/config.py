@@ -13,8 +13,9 @@ from typing import Optional
 import tomllib
 
 
-# Bundled status-analysis gatherer and methodology (absorbed from ai-helpers).
+# Bundled status-analysis gatherer and R/Y/G methodology (absorbed from ai-helpers).
 _STATUS_ANALYSIS_REL = Path("status_analysis")
+_METHODOLOGY_FILE = "methodology.md"
 
 # Output ceiling per API call. Gateway models that emit reasoning tokens spend
 # this same budget on thinking, so leave ample room above the ~100-200 token
@@ -114,8 +115,8 @@ class UserPrefs:
     max_tokens: int = DEFAULT_MAX_TOKENS
     coding_agent: Optional[str] = None
     writing_rules: list = field(default_factory=list)
+    methodology: Optional[str] = None
     jira_url: str = "https://redhat.atlassian.net"
-    skills_dir: Optional[str] = None
     profiles: dict = field(default_factory=dict)
     columns: list[str | dict] = field(default_factory=lambda: list(DEFAULT_COLUMNS))
     resolved_columns: list[ReviewColumn] = field(init=False)
@@ -160,8 +161,8 @@ def load_prefs(path: Optional[Path] = None) -> UserPrefs:
         max_tokens=_coerce_max_tokens(llm.get("max_tokens")),
         coding_agent=llm.get("coding_agent"),
         writing_rules=llm.get("writing_rules", []),
+        methodology=llm.get("methodology"),
         jira_url=jira.get("url", "https://redhat.atlassian.net"),
-        skills_dir=jira.get("skills_dir"),
         profiles=data.get("profiles", {}),
         columns=tui.get("columns", list(DEFAULT_COLUMNS)),
         target_version_field=jira.get("target_version_field", "customfield_10855"),
@@ -303,9 +304,9 @@ def _save_cache_meta(args, date_dir: Path) -> None:
 
 # ─── Path Resolution ─────────────────────────────────────────────────────────
 
-def bundled_skills_dir() -> Path:
-    """Return the status-analysis directory shipped with herald."""
-    return Path(__file__).resolve().parent / _STATUS_ANALYSIS_REL
+def methodology_path() -> Path:
+    """Return the R/Y/G methodology document shipped with herald."""
+    return Path(__file__).resolve().parent / _STATUS_ANALYSIS_REL / _METHODOLOGY_FILE
 
 
 def _get_data_dir() -> Path:
@@ -333,34 +334,3 @@ def _get_state_dir() -> Path:
     else:
         base = os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state"))
     return Path(base) / "herald"
-
-
-def find_skills_dir(prefs: Optional[UserPrefs] = None) -> Path:
-    """Return the bundled status-analysis dir, unless explicitly overridden.
-
-    1. [jira] skills_dir in prefs.toml (explicit override)
-    2. HERALD_SKILLS_DIR environment variable
-    3. The copy bundled inside the herald package
-
-    There is no clone or data-dir fallback: the gatherer and methodology
-    ship with herald, so a first run needs neither network access nor git.
-    """
-    if prefs and prefs.skills_dir:
-        p = Path(prefs.skills_dir).expanduser()
-        if p.exists():
-            return p
-        raise FileNotFoundError(f"skills_dir from prefs not found: {p}")
-
-    env = os.environ.get("HERALD_SKILLS_DIR")
-    if env:
-        p = Path(env)
-        if p.exists():
-            return p
-        raise FileNotFoundError(f"HERALD_SKILLS_DIR not found: {p}")
-
-    bundled = bundled_skills_dir()
-    if not bundled.exists():
-        raise FileNotFoundError(
-            f"Bundled status-analysis dir not found: {bundled}"
-        )
-    return bundled
